@@ -8,6 +8,7 @@
 #include <string.h>
 
 #ifdef __vita__
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #else
 #include <pthread.h>
@@ -36,6 +37,7 @@ static struct {
 
 	r4_ready_tex_t done[READY_CAP];
 	int d_head, d_tail, d_count;
+	int waiting; /* guarded by W.mtx: avoids redundant sceKernelSignalSema when worker is busy */
 
 	char inflight[192];
 
@@ -71,11 +73,84 @@ static void w_unlock(void)
 static void w_signal(void)
 {
 #ifdef __vita__
-	sceKernelSignalSema(W.sema, 1);
+	if (W.waiting) {
+		W.waiting = 0;
+		sceKernelSignalSema(W.sema, 1);
+	}
 #else
 	pthread_cond_signal(&W.cv);
 #endif
 }
+
+void r4_ready_tex_discard(r4_ready_tex_t *t)
+{
+	if (!t) return;
+#ifdef __vita__
+	if (t->uid >= 0) {
+		sceKernelFreeMemBlock((SceUID)t->uid);
+		t->uid = -1;
+		t->datap = NULL;
+		t->alloc_size = 0;
+	}
+#endif
+	free(t->px);
+	t->px = NULL;
+}
+
+#ifdef __vita__
+static int vita_pack_linear_memblock(const uint8_t *src, int w, int h, int bpp,
+                                     int32_t *out_uid, void **out_datap,
+                                     size_t *out_alloc, size_t *out_raw)
+{
+	if (!src || w <= 0 || h <= 0 || w > 4096 || h > 4096 || (bpp != 2 && bpp != 4))
+		return 0;
+	unsigned int aligned_w = ((unsigned int)w + 7u) & ~7u;
+	unsigned int stride = aligned_w * (unsigned int)bpp;
+	unsigned int row_bytes = (unsigned int)w * (unsigned int)bpp;
+	size_t raw_size = (size_t)stride * (size_t)h;
+	size_t alloc_size = (raw_size + 4095u) & ~(size_t)4095u;
+	SceUID uid = sceKernelAllocMemBlock("r4_img_tex", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+	                                    (SceSize)alloc_size, NULL);
+	if (uid < 0) return 0;
+	void *datap = NULL;
+	if (sceKernelGetMemBlockBase(uid, &datap) < 0 || !datap) {
+		sceKernelFreeMemBlock(uid);
+		return 0;
+	}
+	uint8_t *dst_base = (uint8_t *)datap;
+	if (stride == row_bytes) {
+		memcpy(dst_base, src, raw_size);
+	} else {
+		unsigned int pad_bytes = stride - row_bytes;
+		for (int y = 0; y < h; y++) {
+			uint8_t *row = dst_base + (size_t)y * stride;
+			const uint8_t *srow = src + (size_t)y * row_bytes;
+			memcpy(row, srow, row_bytes);
+			if (bpp == 4) {
+				const uint8_t *edge = row + row_bytes - 4u;
+				uint8_t *p = row + row_bytes;
+				unsigned int rem = pad_bytes;
+				while (rem >= 4u) {
+					p[0] = edge[0]; p[1] = edge[1]; p[2] = edge[2]; p[3] = edge[3];
+					p += 4;
+					rem -= 4u;
+				}
+			} else {
+				uint16_t edge;
+				memcpy(&edge, row + row_bytes - 2u, 2u);
+				uint16_t *p = (uint16_t *)(row + row_bytes);
+				unsigned int rem = pad_bytes / 2u;
+				while (rem-- > 0u) *p++ = edge;
+			}
+		}
+	}
+	*out_uid = (int32_t)uid;
+	*out_datap = datap;
+	*out_alloc = alloc_size;
+	*out_raw = (size_t)w * (size_t)h * (size_t)bpp;
+	return 1;
+}
+#endif
 
 static int path_in_locked(const char *path, int promote_urgent, int pinned)
 {
@@ -115,6 +190,10 @@ static int path_in_locked(const char *path, int promote_urgent, int pinned)
 
 static void worker_loop(void)
 {
+	/* Persistent compressed-file read buffer: eliminates malloc/free & __malloc_lock contention with QuickJS! */
+	uint8_t *raw_scratch = NULL;
+	size_t raw_cap = 0;
+
 	for (;;) {
 		tex_job_t job;
 		int have = 0;
@@ -123,6 +202,7 @@ static void worker_loop(void)
 		for (;;) {
 			if (W.stop) {
 				w_unlock();
+				free(raw_scratch);
 				return;
 			}
 			if (W.d_count < READY_LIMIT) {
@@ -152,42 +232,98 @@ static void worker_loop(void)
 				}
 			}
 #ifdef __vita__
+			W.waiting = 1;
 			w_unlock();
 			SceUInt timeout = 250000;
 			sceKernelWaitSema(W.sema, 1, &timeout);
 			w_lock();
+			W.waiting = 0;
 #else
 			pthread_cond_wait(&W.cv, &W.mtx);
 #endif
 		}
 		w_unlock();
 
-		/* Decode completely off the main thread (PAK I/O + NEON JPEG/PNG + RGB565 dither + magenta scan). */
+		/* Decode completely off the main thread (PAK I/O into reusable scratch + NEON/LZ4 + zero-copy Vita memblock!). */
 		size_t raw_len = 0;
-		uint8_t *raw = (uint8_t *)r4_pak_read(job.path, &raw_len);
-		int w = 0, h = 0, fmt = R4_IMG_RGBA8888;
+		int read_ok = r4_pak_read_into(job.path, &raw_scratch, &raw_cap, &raw_len) != NULL;
+		int w = 0, h = 0, pw = 0, ph = 0, fmt = R4_IMG_RGBA8888;
 		uint8_t *px = NULL;
-		if (raw && raw_len > 0)
-			px = r4_decode_image_ex(raw, raw_len, job.path, 1, &w, &h, &fmt);
-		free(raw);
+		int32_t uid = -1;
+		void *datap = NULL;
+		size_t alloc_size = 0, raw_size = 0;
+
+		if (read_ok && raw_scratch && raw_len > 0) {
+#ifdef __vita__
+			if (raw_len >= sizeof(r4t_hdr_t) &&
+			    raw_scratch[0] == 'R' && raw_scratch[1] == '4' &&
+			    raw_scratch[2] == 'T' && raw_scratch[3] == 'X') {
+				r4t_hdr_t hdr;
+				if (r4_decode_r4tx_hdr(raw_scratch, raw_len, &hdr)) {
+					size_t asz = ((size_t)hdr.raw_size + 4095u) & ~(size_t)4095u;
+					SceUID m = sceKernelAllocMemBlock("r4_bc_tex", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+					                                  (SceSize)asz, NULL);
+					if (m >= 0) {
+						void *base = NULL;
+						if (sceKernelGetMemBlockBase(m, &base) >= 0 && base &&
+						    r4_decode_r4tx_payload(raw_scratch, raw_len, &hdr, (uint8_t *)base)) {
+							uid = (int32_t)m;
+							datap = base;
+							alloc_size = asz;
+							raw_size = (size_t)hdr.raw_size;
+							w = (int)hdr.w;
+							h = (int)hdr.h;
+							pw = (int)hdr.pw;
+							ph = (int)hdr.ph;
+							fmt = (int)hdr.fmt;
+						} else {
+							sceKernelFreeMemBlock(m);
+						}
+					}
+				}
+			}
+			if (uid < 0) {
+				px = r4_decode_image_ex(raw_scratch, raw_len, job.path, 1, &w, &h, &fmt);
+				if (px && w > 0 && h > 0 && (fmt == R4_IMG_RGB565 || fmt == R4_IMG_RGBA8888)) {
+					int bpp = (fmt == R4_IMG_RGB565) ? 2 : 4;
+					if (vita_pack_linear_memblock(px, w, h, bpp, &uid, &datap, &alloc_size, &raw_size)) {
+						free(px);
+						px = NULL;
+					}
+				}
+			}
+#else
+			px = r4_decode_image_ex(raw_scratch, raw_len, job.path, 1, &w, &h, &fmt);
+#endif
+		}
+
+		r4_ready_tex_t item;
+		memset(&item, 0, sizeof item);
+		memcpy(item.path, job.path, sizeof item.path);
+		item.px = px;
+		item.uid = uid;
+		item.datap = datap;
+		item.alloc_size = alloc_size;
+		item.raw_size = raw_size;
+		item.w = w;
+		item.h = h;
+		item.pw = pw;
+		item.ph = ph;
+		item.linear = job.linear;
+		item.pinned = job.pinned;
+		item.fmt = fmt;
 
 		w_lock();
 		W.inflight[0] = '\0';
 		if (W.stop || W.d_count >= READY_CAP) {
-			free(px);
+			w_unlock();
+			r4_ready_tex_discard(&item);
 		} else {
-			r4_ready_tex_t *slot = &W.done[W.d_tail];
-			memcpy(slot->path, job.path, sizeof slot->path);
-			slot->px = px;
-			slot->w = w;
-			slot->h = h;
-			slot->linear = job.linear;
-			slot->pinned = job.pinned;
-			slot->fmt = fmt;
+			W.done[W.d_tail] = item;
 			W.d_tail = (W.d_tail + 1) % READY_CAP;
-			W.d_count++;
+			__atomic_store_n(&W.d_count, W.d_count + 1, __ATOMIC_RELEASE);
+			w_unlock();
 		}
-		w_unlock();
 	}
 }
 
@@ -278,10 +414,10 @@ void r4_tex_worker_shutdown(void)
 #endif
 	for (int i = 0; i < W.d_count; i++) {
 		int idx = (W.d_head + i) % READY_CAP;
-		free(W.done[idx].px);
-		W.done[idx].px = NULL;
+		r4_ready_tex_discard(&W.done[idx]);
 	}
-	W.d_head = W.d_tail = W.d_count = 0;
+	W.d_head = W.d_tail = 0;
+	__atomic_store_n(&W.d_count, 0, __ATOMIC_RELEASE);
 	W.u_head = W.u_tail = W.u_count = 0;
 	W.b_head = W.b_tail = W.b_count = 0;
 	W.ready = 0;
@@ -348,9 +484,11 @@ int r4_tex_worker_pop_ready(r4_ready_tex_t *out)
 	}
 	*out = W.done[W.d_head];
 	W.done[W.d_head].px = NULL;
+	W.done[W.d_head].uid = -1;
+	W.done[W.d_head].datap = NULL;
 	W.done[W.d_head].path[0] = '\0';
 	W.d_head = (W.d_head + 1) % READY_CAP;
-	W.d_count--;
+	__atomic_store_n(&W.d_count, W.d_count - 1, __ATOMIC_RELEASE);
 	if (W.u_count > 0 || W.b_count > 0)
 		w_signal();
 	w_unlock();
@@ -360,6 +498,8 @@ int r4_tex_worker_pop_ready(r4_ready_tex_t *out)
 int r4_tex_worker_take_ready(const char *path, r4_ready_tex_t *out)
 {
 	if (!W.ready || !path || !out)
+		return 0;
+	if (__atomic_load_n(&W.d_count, __ATOMIC_ACQUIRE) <= 0)
 		return 0;
 	w_lock();
 	for (int i = 0; i < W.d_count; i++) {
@@ -372,9 +512,11 @@ int r4_tex_worker_take_ready(const char *path, r4_ready_tex_t *out)
 				int b = (W.d_head + k + 1) % READY_CAP;
 				W.done[a] = W.done[b];
 			}
-			W.d_count--;
+			__atomic_store_n(&W.d_count, W.d_count - 1, __ATOMIC_RELEASE);
 			W.d_tail = (W.d_head + W.d_count) % READY_CAP;
 			W.done[W.d_tail].px = NULL;
+			W.done[W.d_tail].uid = -1;
+			W.done[W.d_tail].datap = NULL;
 			W.done[W.d_tail].path[0] = '\0';
 			if (W.u_count > 0 || W.b_count > 0)
 				w_signal();
@@ -390,8 +532,5 @@ int r4_tex_worker_ready_count(void)
 {
 	if (!W.ready)
 		return 0;
-	w_lock();
-	int n = W.d_count;
-	w_unlock();
-	return n;
+	return __atomic_load_n(&W.d_count, __ATOMIC_ACQUIRE);
 }

@@ -10,7 +10,7 @@
 
 ## 游戏运行真实 UI 截图 (`960×544`)
 
-以下截图全部由当前 `v1.3.0` 版本引擎直接渲染导出：
+以下截图全部由当前 `v1.3.1` 版本引擎直接渲染导出：
 
 | 主标题画面（高清底图与安卓 1.4.2 糖果按钮） | 新游戏设置（8 张原版图 + 11 张自制图 + 大富豪 + 即时制） |
 | :---: | :---: |
@@ -58,7 +58,7 @@
 - **模拟器**：支持 **Vita3K**（推荐 Vulkan 后端，`960×544` 原生比例）。
 
 ### 安装步骤
-1. 前往本仓库的 **[Releases](../../releases)** 页面下载最新版本的 `Rich4-PSVita-v<版本号>.vpk`（例如 `Rich4-PSVita-v1.3.0.vpk`）。
+1. 前往本仓库的 **[Releases](../../releases)** 页面下载最新版本的 `Rich4-PSVita-v<版本号>.vpk`（例如 `Rich4-PSVita-v1.3.1.vpk`）。
 2. 通过 USB 或 FTP 将 `.vpk` 传至 PS Vita，在 **VitaShell** 中选中并按确认安装（Title ID: `RICH4VT01`）。
    - **完整独立版 VPK**（约 `656 MiB`）：已内置经 GXM 硬件压缩优化的 `assets/rich4.pak`，安装后回到 LiveArea 点击气泡即可直接游玩。
    - **轻量核心版 VPK**（约 `16 MiB`）：若 Release 标注为轻量核心版，请额外将 `rich4.pak` 放置于主机 `ux0:data/Rich4/rich4.pak` 路径下，启动时会自动挂载识别（后续版本升级仅需覆盖安装轻量 VPK）。
@@ -104,7 +104,7 @@
 │   ├── tools/r4_pack_bc.c      # 离线多线程 GXM Morton BC1/BC3 (R4TX) 纹理压缩器源码
 │   └── tests/                  # SceGxm 故障恢复、顶点批处理与 RFTA 字库 C11 单元测试
 ├── tools/                      # 离线构建脚本（环境垫片、字库烘焙、资源归档、ESBuild 打包与回归截图）
-├── VERSION                     # 项目发布版本号（如 1.3.0，CMake 与 GitHub Actions 自动读取）
+├── VERSION                     # 项目发布版本号（如 1.3.1，CMake 与 GitHub Actions 自动读取）
 ├── LICENSE                     # GNU GPL v3.0 开源协议
 └── README.md
 ```

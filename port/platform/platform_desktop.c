@@ -43,6 +43,8 @@ int rf3_platform_init(rf3_platform_t *p, const char *title, int w, int h)
 	return 0;
 }
 
+void rf3_platform_boost_clocks(void) {}
+
 void rf3_platform_poll(rf3_platform_t *p, rf3_input_t *in)
 {
 	memset(in, 0, sizeof *in);

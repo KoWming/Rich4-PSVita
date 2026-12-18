@@ -304,6 +304,20 @@ void rf3r_texture_update(int tex, const uint8_t *rgba)
 	memcpy(R.tex[tex].px, rgba, (size_t)R.tex[tex].w * R.tex[tex].h * 4);
 }
 
+void rf3r_texture_set_valid_height(int tex, int valid_h)
+{
+	(void)tex;
+	(void)valid_h;
+}
+
+int rf3r_texture_adopt_memblock(int32_t uid, void *datap, size_t alloc_size,
+                                int w, int h, int pw, int ph, int img_fmt, int linear)
+{
+	(void)uid; (void)datap; (void)alloc_size; (void)w; (void)h;
+	(void)pw; (void)ph; (void)img_fmt; (void)linear;
+	return 0;
+}
+
 void rf3r_texture_update_region(int tex, const uint8_t *rgba, int y, int h)
 {
 	int id = tex;

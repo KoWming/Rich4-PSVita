@@ -38,6 +38,7 @@ enum {
 
 int rf3_platform_init(rf3_platform_t *p, const char *title, int w, int h);
 void rf3_platform_poll(rf3_platform_t *p, rf3_input_t *in);
+void rf3_platform_boost_clocks(void);
 void rf3_platform_swap(rf3_platform_t *p);
 void rf3_platform_delay(int ms);
 void rf3_platform_shutdown(rf3_platform_t *p);
@@ -68,6 +69,10 @@ int rf3r_texture_create(const uint8_t *rgba, int w, int h, int linear_filter);
 int rf3r_texture_create_rgb565(const uint16_t *rgb565, int w, int h, int linear_filter);
 // Hardware-compressed pre-swizzled PowerVR GXM BC3 (DXT5) / BC1 (DXT1) texture (4:1 / 8:1 VRAM!).
 int rf3r_texture_create_bc(const uint8_t *swizzled, int w, int h, int pw, int ph, int is_bc3, int linear_filter);
+// Zero-copy PS Vita USER_RW memblock adoption (Core 2 decodes straight into SceUID memblock).
+// On success takes ownership of uid and returns texture handle > 0; on failure returns 0 (caller frees uid).
+int rf3r_texture_adopt_memblock(int32_t uid, void *datap, size_t alloc_size,
+                                int w, int h, int pw, int ph, int img_fmt, int linear_filter);
 void rf3r_texture_destroy(int tex);
 // Re-upload pixels into an existing texture of the same size (BitmapData redraws).
 void rf3r_texture_update(int tex, const uint8_t *rgba);
@@ -75,6 +80,7 @@ void rf3r_texture_update(int tex, const uint8_t *rgba);
  * packed, same layout as rf3r_texture_update). Falls back to a full update when the
  * region is empty or out of bounds. Same completion-boundary rules as _update. */
 void rf3r_texture_update_region(int tex, const uint8_t *rgba, int y, int h);
+void rf3r_texture_set_valid_height(int tex, int valid_h);
 
 // A quad in pixel space; uv in 0..1 of the texture; color is 0xAARRGGBB (premultiply-free).
 // Global view transform: the game runs at 1280x720 in its own coordinates while the Vita

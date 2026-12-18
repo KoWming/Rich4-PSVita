@@ -1,17 +1,27 @@
 // r4_tex_worker.h -- Dedicated background texture decode worker thread (Core 1/2 on PS Vita, pthread on Desktop).
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
 	char path[192];
-	uint8_t *px; /* NULL when missing/decode failed; caller frees via free() */
+	uint8_t *px;     /* Heap decoded buffer on Desktop/fallback; NULL when uid >= 0 or failed */
+	int32_t uid;     /* PS Vita USER_RW SceUID memblock pre-populated by Core 2 (-1 if unused) */
+	void *datap;     /* Base pointer of uid memblock on PS Vita (NULL if unused) */
+	size_t alloc_size;
+	size_t raw_size; /* GPU payload bytes (BC raw_size or aligned_w*h*bpp) */
 	int w;
 	int h;
+	int pw;          /* Padded power-of-2 width for BC1/BC3 */
+	int ph;          /* Padded power-of-2 height for BC1/BC3 */
 	int linear;
 	int pinned;
-	int fmt; /* R4_IMG_RGBA8888 or R4_IMG_RGB565 */
+	int fmt; /* R4_IMG_RGBA8888, R4_IMG_RGB565, R4_IMG_BC3, or R4_IMG_BC1 */
 } r4_ready_tex_t;
+
+/* Releases whichever backing buffer (Vita memblock uid or heap px) is still owned by t. */
+void r4_ready_tex_discard(r4_ready_tex_t *t);
 
 void r4_tex_worker_init(void);
 void r4_tex_worker_shutdown(void);

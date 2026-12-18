@@ -42,6 +42,12 @@ export class MapLoadingOverlay {
   private groundQueued = false;
   private clipsQueued = false;
   private readyFired = false;
+  private spritesDone: Uint8Array;
+  private spritesDoneN = 0;
+  private groundDone: Uint8Array;
+  private groundDoneN = 0;
+  private clipsDone: Uint8Array;
+  private clipsDoneN = 0;
 
   constructor(
     name: string,
@@ -55,6 +61,9 @@ export class MapLoadingOverlay {
     this.manifest = manifest;
     this.onReady = onReady;
     this.minShowMs = minShowMs;
+    this.spritesDone = new Uint8Array(manifest.coreSprites.length);
+    this.groundDone = new Uint8Array(manifest.groundTiles.length);
+    this.clipsDone = new Uint8Array(manifest.clipSprites.length);
     const now = host.now();
     this.startMs = now;
     this.tipChangedAt = now;
@@ -93,15 +102,20 @@ export class MapLoadingOverlay {
       const list = this.manifest.coreSprites;
       if (!this.spritesQueued) {
         this.spritesQueued = true;
-        for (const [arch, res, pinned] of list) {
-          bank.warmSprite(arch, res, false, pinned);
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i];
+          bank.warmSprite(entry[0], entry[1], false, entry[2]);
         }
       }
-      let done = 0;
-      for (const [arch, res] of list) {
-        if (bank.isSpriteReady(arch, res, 4, 4)) done++;
+      for (let i = 0; i < list.length; i++) {
+        if (this.spritesDone[i]) continue;
+        const entry = list[i];
+        if (bank.isSpriteReady(entry[0], entry[1], 4, 4)) {
+          this.spritesDone[i] = 1;
+          this.spritesDoneN++;
+        }
       }
-      const f = list.length > 0 ? done / list.length : 1;
+      const f = list.length > 0 ? this.spritesDoneN / list.length : 1;
       this.targetPct = Math.max(this.targetPct, 0.08 + f * 0.42);
       if (f >= 1 || timedOut) {
         this.phase = 'ground';
@@ -111,15 +125,24 @@ export class MapLoadingOverlay {
       const tiles = this.manifest.groundTiles;
       if (!this.groundQueued) {
         this.groundQueued = true;
-        for (const p of tiles) {
-          if (!bank.isPicResident(p)) bank.pic(p, false, true);
+        for (let i = 0; i < tiles.length; i++) {
+          const p = tiles[i];
+          if (bank.isPicResident(p)) {
+            this.groundDone[i] = 1;
+            this.groundDoneN++;
+          } else {
+            bank.pic(p, false, true);
+          }
         }
       }
-      let done = 0;
-      for (const p of tiles) {
-        if (bank.isPicResident(p)) done++;
+      for (let i = 0; i < tiles.length; i++) {
+        if (this.groundDone[i]) continue;
+        if (bank.isPicResident(tiles[i])) {
+          this.groundDone[i] = 1;
+          this.groundDoneN++;
+        }
       }
-      const f = tiles.length > 0 ? done / tiles.length : 1;
+      const f = tiles.length > 0 ? this.groundDoneN / tiles.length : 1;
       this.targetPct = Math.max(this.targetPct, 0.50 + f * 0.36);
       if (f >= 1 || timedOut) {
         this.phase = 'clips';
@@ -130,15 +153,20 @@ export class MapLoadingOverlay {
         this.what = '預載出場動畫…';
         if (!this.clipsQueued) {
           this.clipsQueued = true;
-          for (const [arch, res] of clips) {
-            bank.warmSprite(arch, res, false, false);
+          for (let i = 0; i < clips.length; i++) {
+            const entry = clips[i];
+            bank.warmSprite(entry[0], entry[1], false, false);
           }
         }
-        let done = 0;
-        for (const [arch, res] of clips) {
-          if (bank.isSpriteReady(arch, res, 8, 4)) done++;
+        for (let i = 0; i < clips.length; i++) {
+          if (this.clipsDone[i]) continue;
+          const entry = clips[i];
+          if (bank.isSpriteReady(entry[0], entry[1], 8, 4)) {
+            this.clipsDone[i] = 1;
+            this.clipsDoneN++;
+          }
         }
-        const f = done / clips.length;
+        const f = this.clipsDoneN / clips.length;
         this.targetPct = Math.max(this.targetPct, 0.86 + f * 0.14);
         if ((f >= 1 && elapsed >= this.minShowMs) || timedOut) {
           this.beginClose(nowMs);
@@ -230,9 +258,7 @@ export class MapLoadingOverlay {
     draw.roundRect(picX, picY, picW, picH, 10, argb(a255, 255, 255, 255));
     draw.rect(picX + 3, picY + 3, picW - 6, picH - 6, argb(a255, 11, 36, 39));
     if (this.manifest.previewPath) {
-      draw.pushClip(picX + 3, picY + 3, picW - 6, picH - 6);
       bank.drawPicInBox(this.manifest.previewPath, picX + 3, picY + 3, picW - 6, picH - 6, 'cover', argb(a255, 255, 255, 255));
-      draw.popClip();
     }
     draw.strokeRoundRect(picX + 1.5, picY + 1.5, picW - 3, picH - 3, 8.5, 3, argb(a255, 255, 255, 255));
 

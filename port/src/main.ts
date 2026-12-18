@@ -11,6 +11,7 @@ import {
   draw,
   host,
   input,
+  lang,
   rgb,
   SCREEN_H,
   SCREEN_W,
@@ -437,6 +438,150 @@ function extractSeaLogLines(s: GameEvent, g: Game): SeaLogEntry[] {
   }
 }
 
+const _SAKAMOTO_T = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+const _MONTH_DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+function utcWeekday(y: number, m: number, d: number): number {
+  const yy = m < 3 ? y - 1 : y;
+  return (yy + Math.floor(yy / 4) - Math.floor(yy / 100) + Math.floor(yy / 400) + _SAKAMOTO_T[m - 1] + d) % 7;
+}
+function utcDaysInMonth(y: number, m: number): number {
+  if (m === 2) return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28;
+  return _MONTH_DAYS[m] ?? 30;
+}
+
+function shortMoney(n: number): string {
+  const a = Math.abs(n);
+  const s = n < 0 ? '-' : '';
+  if (a >= 1e8) return `${s}${(a / 1e8).toFixed(a >= 1e9 ? 1 : 2)}億`;
+  if (a >= 1e4) return `${s}${(a / 1e4).toFixed(a >= 1e6 ? 0 : 1)}萬`;
+  return `${s}${Math.round(a)}`;
+}
+
+const RT_COUNT_MAP: readonly (readonly [string, string, string])[] = [
+  ['3', '2', '1'],
+  ['3', '2', '1'],
+  ['三', '二', '一'],
+  ['參', '貳', '壹'],
+  ['三', '二', '一'],
+  ['III', 'II', 'I'],
+  ['三', '二', '一'],
+  ['3', '2', '1'],
+  ['|||', '||', '|'],
+  ['叁', '贰', '壹'],
+  ['3', '2', '1'],
+  ['3', '2', '1'],
+];
+const RT_COUNT_FALLBACK: readonly [string, string, string] = ['3', '2', '1'];
+
+// Zero-alloc convex polygon clipper against [cx0..cx1] for SlotMini diagonal glint (avoids 2 GXM stencil passes!)
+const _glintBufA = new Float32Array(16);
+const _glintBufB = new Float32Array(16);
+function drawClippedGlint(
+  sx: number,
+  gy: number,
+  gh: number,
+  cx0: number,
+  cy0: number,
+  cx1: number,
+  cy1: number,
+  col: number,
+) {
+  const slope = -24 / Math.max(1, gh);
+  const tx0 = sx + slope * (cy0 - gy);
+  const bx0 = sx + slope * (cy1 - gy);
+  // 4-vertex Y-clipped parallelogram clockwise: TL -> TR -> BR -> BL
+  _glintBufA[0] = tx0;      _glintBufA[1] = cy0;
+  _glintBufA[2] = tx0 + 28; _glintBufA[3] = cy0;
+  _glintBufA[4] = bx0 + 28; _glintBufA[5] = cy1;
+  _glintBufA[6] = bx0;      _glintBufA[7] = cy1;
+  let nIn = 4;
+
+  // Clip against x >= cx0 (A -> B)
+  let nOut = 0;
+  for (let i = 0; i < nIn; i++) {
+    const j = (i + 1) % nIn;
+    const ax = _glintBufA[i * 2], ay = _glintBufA[i * 2 + 1];
+    const bx = _glintBufA[j * 2], by = _glintBufA[j * 2 + 1];
+    const aIn = ax >= cx0;
+    const bIn = bx >= cx0;
+    if (aIn) {
+      _glintBufB[nOut * 2] = ax;
+      _glintBufB[nOut * 2 + 1] = ay;
+      nOut++;
+      if (!bIn && bx !== ax) {
+        const t = (cx0 - ax) / (bx - ax);
+        _glintBufB[nOut * 2] = cx0;
+        _glintBufB[nOut * 2 + 1] = ay + (by - ay) * t;
+        nOut++;
+      }
+    } else if (bIn && bx !== ax) {
+      const t = (cx0 - ax) / (bx - ax);
+      _glintBufB[nOut * 2] = cx0;
+      _glintBufB[nOut * 2 + 1] = ay + (by - ay) * t;
+      nOut++;
+    }
+  }
+  if (nOut < 3) return;
+
+  // Clip against x <= cx1 (B -> A)
+  nIn = nOut;
+  nOut = 0;
+  for (let i = 0; i < nIn; i++) {
+    const j = (i + 1) % nIn;
+    const ax = _glintBufB[i * 2], ay = _glintBufB[i * 2 + 1];
+    const bx = _glintBufB[j * 2], by = _glintBufB[j * 2 + 1];
+    const aIn = ax <= cx1;
+    const bIn = bx <= cx1;
+    if (aIn) {
+      _glintBufA[nOut * 2] = ax;
+      _glintBufA[nOut * 2 + 1] = ay;
+      nOut++;
+      if (!bIn && bx !== ax) {
+        const t = (cx1 - ax) / (bx - ax);
+        _glintBufA[nOut * 2] = cx1;
+        _glintBufA[nOut * 2 + 1] = ay + (by - ay) * t;
+        nOut++;
+      }
+    } else if (bIn && bx !== ax) {
+      const t = (cx1 - ax) / (bx - ax);
+      _glintBufA[nOut * 2] = cx1;
+      _glintBufA[nOut * 2 + 1] = ay + (by - ay) * t;
+      nOut++;
+    }
+  }
+  if (nOut < 3) return;
+  if (nOut === 3) {
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[2], _glintBufA[3], _glintBufA[4], _glintBufA[5], _glintBufA[4], _glintBufA[5], col);
+  } else if (nOut === 4) {
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[2], _glintBufA[3], _glintBufA[4], _glintBufA[5], _glintBufA[6], _glintBufA[7], col);
+  } else if (nOut === 5) {
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[2], _glintBufA[3], _glintBufA[4], _glintBufA[5], _glintBufA[6], _glintBufA[7], col);
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[6], _glintBufA[7], _glintBufA[8], _glintBufA[9], _glintBufA[8], _glintBufA[9], col);
+  } else {
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[2], _glintBufA[3], _glintBufA[4], _glintBufA[5], _glintBufA[6], _glintBufA[7], col);
+    draw.fillPoly4(_glintBufA[0], _glintBufA[1], _glintBufA[6], _glintBufA[7], _glintBufA[8], _glintBufA[9], _glintBufA[10], _glintBufA[11], col);
+  }
+}
+
+interface LiveFeedEntry {
+  who: number;
+  text: string;
+  title?: string;
+  color: number;
+  stripe: number;
+  at: number;
+  visY?: number;
+  visVy?: number;
+  visFade?: number;
+  _whoName?: string;
+  _bodyPart?: string;
+  _br?: number;
+  _bg?: number;
+  _bb?: number;
+  _langKey?: string;
+  _omit?: number;
+}
+
 class Rich4VitaApp {
   screen: 'title' | 'game' = 'title';
   readonly prefs = prefs;
@@ -497,7 +642,7 @@ class Rich4VitaApp {
   private rtWalking = new Set<number>();
   private rtWalks = new Map<number, Promise<void>>();
   private rtAlerts: { text: string; tone: 'good' | 'bad' | 'info'; until: number }[] = [];
-  private rtLog: { text: string; title: string; who: number; color: number; stripe: number; at: number; visY?: number; visVy?: number; visFade?: number }[] = [];
+  private rtLog: (LiveFeedEntry & { title: string })[] = [];
   private rtWatched = new Set<number>();
   private rtWatchRects: { id: number; rect: RectBox }[] = [];
   private rtPauseRect: { x: number; y: number; w: number; h: number } | null = null;
@@ -542,7 +687,7 @@ class Rich4VitaApp {
   private sessionToken = 0;
   private sessionStartMs = 0;
   /** Unified borderless stepped-fade live broadcast log (Turn-Based / Tycoon / Voyage) + Card/Tool Loss Notice banner. */
-  private turnLog: { text: string; title: string; who: number; color: number; stripe: number; at: number; visY?: number; visVy?: number; visFade?: number }[] = [];
+  private turnLog: (LiveFeedEntry & { title: string })[] = [];
   private lossHands = new Map<number, { cards: Map<number, number>; tools: Map<number, number> }>();
   private lossCause = '';
   private lossBanner: { who: number; cause: string; cards: [number, number][]; tools: [number, number][]; until: number } | null = null;
@@ -582,14 +727,32 @@ class Rich4VitaApp {
   private panelCacheTab = -1;
   private panelCacheAt = 0;
   private panelCacheVals: [string, string, string] = ['', '', ''];
-  private weatherCacheKey = '';
+  private weatherCacheDate = -1;
+  private weatherCacheMap = -1;
+  private weatherCacheSeed = -1;
   private weatherCacheVal: ReturnType<typeof todayWeather> | null = null;
+  // Throttled Realtime auto-save & cached HUD metrics (zero per-frame allocs)
+  private rtLastAutoSaveDay = -999;
+  private rtLastAutoSaveMs = 0;
+  private rtRankSortNextMs = 0;
+  private rtCoopHum = 0;
+  private rtCoopCpu = 0;
+  private readonly rtWealthBuf = new Float64Array(16);
+  private rtSwKey = -1;
+  private rtSwStr = '';
+  private rtSwW = 66;
+  private rtCdRollQ = -2;
+  private rtCdCardS = -2;
+  private rtCdLangKey = '';
+  private rtCdText = '';
+  private rtCdW = 0;
   // Reusable zero-alloc scratch arrays for Realtime HUD hot paths
   private readonly rtOrderBuf: Player[] = [];
   private readonly rtOthersBuf: Player[] = [];
-  private readonly rtVisibleLogBuf: { who: number; text: string; title?: string; color: number; stripe: number; at: number; visY?: number; visVy?: number; visFade?: number }[] = [];
+  private readonly rtVisibleLogBuf: LiveFeedEntry[] = [];
   private readonly rtFeedYBuf = new Float32Array(6);
   private readonly rtFeedABuf = new Uint8Array(6);
+  private readonly rtFeedWhoWBuf = new Float32Array(6);
   private readonly rtRowYBuf = new Float32Array(8);
   private readonly rtHeldTxtBuf: string[] = [];
   private readonly rtCashValBuf: string[] = [];
@@ -609,7 +772,7 @@ class Rich4VitaApp {
     installCinemaSteps(warmCinemaShots);
     host.boot_progress?.(0.95, '正在进入主菜单...');
     onWeatherMode(() => {
-      this.weatherCacheKey = '';
+      this.weatherCacheDate = -1;
     });
     this.titleFlow = new TitleAndSetupFlow((g, w) => this.startSession(g, w));
     this.titleFlow.enterTitle();
@@ -618,7 +781,7 @@ class Rich4VitaApp {
   /** Debug / screenshot helper matching upstream WeatherFx.force(); pass undefined to resume real calendar weather. */
   forceWeather(kind?: WeatherKind | null, intensity = 0.85, wind = 0.55) {
     overrideWeather(kind === undefined ? undefined : kind === null ? null : { kind, intensity, wind });
-    this.weatherCacheKey = '';
+    this.weatherCacheDate = -1;
     this.board.invalidateWeather(true);
   }
 
@@ -628,11 +791,20 @@ class Rich4VitaApp {
   }
 
   returnToTitle() {
+    if (this.rt && this.game && !this.game.winner) {
+      this.game.rtNow = this.rt.now;
+      writeAutoSave(this.game, null);
+    }
     setCurrencyWen(false);
     setActiveUiTheme('classic');
     this.sessionToken++;
     sessionTimer.clearAll();
     this.pendingAutoSaveAt = 0;
+    this.rtLastAutoSaveDay = -999;
+    this.rtLastAutoSaveMs = 0;
+    this.rtRankSortNextMs = 0;
+    this.rtSwKey = -1;
+    this.rtCdRollQ = -2;
     this.rt = null;
     this.rtPaused = false;
     this.rtAskingId = -1;
@@ -801,6 +973,11 @@ class Rich4VitaApp {
       this.rtAskingId = -1;
       this.rtAlerts = [];
       this.rtLog = [];
+      this.rtLastAutoSaveDay = game.daysElapsed;
+      this.rtLastAutoSaveMs = host.now();
+      this.rtRankSortNextMs = 0;
+      this.rtSwKey = -1;
+      this.rtCdRollQ = -2;
       this.rtWatched = new Set(game.players.filter(p => p.id !== this.rtMeSeat).map(p => p.id));
       bank.pic('maps/remake/rt/clock-face.png', false, true);
       bank.pic('maps/remake/rt/clock-hand.png', false, true);
@@ -987,16 +1164,25 @@ class Rich4VitaApp {
         this.pushRtLog(`${g.name(s.p)} 宣告破產！`, '系統', s.p);
         this.pushRtAlert(`${g.name(s.p)} 宣告破產！`, 'bad', 3800);
         return;
-      case 'day':
+      case 'day': {
         if (s.newMonth) {
           audio.sfx(Sfx.monthly);
           audio.playBgm(true);
         }
         audio.checkHoliday(holidayThemeFor(g.date, g.settings.mapId));
         g.rtNow = this.rt.now;
-        writeAutoSave(g, null);
+        const saveNow = host.now();
+        if (
+          s.newMonth ||
+          (g.daysElapsed - this.rtLastAutoSaveDay >= 7 && saveNow - this.rtLastAutoSaveMs >= 30000)
+        ) {
+          this.rtLastAutoSaveDay = g.daysElapsed;
+          this.rtLastAutoSaveMs = saveNow;
+          writeAutoSave(g, null);
+        }
         this.statusDirty = true;
         return;
+      }
       case 'fx': {
         const d = (s.data ?? {}) as Record<string, unknown>;
         if (s.kind === 'missile-lock' && s.target === me) {
@@ -1150,9 +1336,17 @@ class Rich4VitaApp {
       );
     }
 
-    // Prune expired alert banners
+    // Prune expired alert banners in-place (zero allocations)
     if (this.rtAlerts.length > 0) {
-      this.rtAlerts = this.rtAlerts.filter(a => nowMs < a.until);
+      let w = 0;
+      for (let i = 0; i < this.rtAlerts.length; i++) {
+        const a = this.rtAlerts[i];
+        if (nowMs < a.until) {
+          if (w !== i) this.rtAlerts[w] = a;
+          w++;
+        }
+      }
+      if (w !== this.rtAlerts.length) this.rtAlerts.length = w;
     }
   }
 
@@ -1165,7 +1359,7 @@ class Rich4VitaApp {
     this.board.walkersEnabled = prefs.mapAnim === 0 && prefs.walkers === 0;
     this.board.jqLoudspeakerEnabled = prefs.jqLoudspeaker === 0;
     this.board.applyGroundStyle(prefs.groundStyle);
-    this.weatherCacheKey = '';
+    this.weatherCacheDate = -1;
     this.board.invalidateWeather(true);
     if (prefs.weather !== 0) audio.setWeather(0, 0, false);
     this.board.cameraMinimal = prefs.camera === 1;
@@ -3262,9 +3456,20 @@ class Rich4VitaApp {
   private isAutopilotActive(): boolean {
     const g = this.game;
     if (!g) return false;
-    const humans = g.players.filter(p => p.human && !p.bankrupt);
-    const list = humans.length ? humans : g.players.filter(p => p.human);
-    return list.length > 0 && list.some(p => p.autopilot);
+    let anyAliveHuman = false;
+    let anyHumanAuto = false;
+    const ps = g.players;
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      if (!p.human) continue;
+      if (!p.bankrupt) {
+        anyAliveHuman = true;
+        if (p.autopilot) return true;
+      } else if (p.autopilot) {
+        anyHumanAuto = true;
+      }
+    }
+    return !anyAliveHuman && anyHumanAuto;
   }
 
   private getAutopilotBannerRect(): RectBox {
@@ -3743,7 +3948,11 @@ class Rich4VitaApp {
       const me = g.players[this.rtMeSeat];
       if (!me || me.bankrupt) return item.key === 'save';
       if (item.key === 'save') return true;
-      if (item.key === 'tool') return me.tools.some(c => c > 0);
+      if (item.key === 'tool') {
+        const ts = me.tools;
+        for (let i = 0; i < ts.length; i++) if (ts[i] > 0) return true;
+        return false;
+      }
       if (item.key === 'card') return me.cards.length > 0;
       if (item.key === 'stock') return !noStocksFinale;
       if (item.key === 'trade') return !noStocksFinale && !!tp && !!(tp.ask as { canTrade?: boolean }).canTrade;
@@ -3753,7 +3962,12 @@ class Rich4VitaApp {
     const pl = g.players[tp.ask.p];
     if (!pl) return false;
     if (item.key === 'save') return true;
-    if (item.key === 'tool') return !!tp.ask.canUseTool && pl.tools.some(c => c > 0);
+    if (item.key === 'tool') {
+      if (!tp.ask.canUseTool) return false;
+      const ts = pl.tools;
+      for (let i = 0; i < ts.length; i++) if (ts[i] > 0) return true;
+      return false;
+    }
     if (item.key === 'card') return !!tp.ask.canUseCard && pl.cards.length > 0;
     if (item.key === 'trade') return !noStocksFinale && !!(tp.ask as { canTrade?: boolean }).canTrade;
     if (item.key === 'stock') return !noStocksFinale;
@@ -4113,6 +4327,12 @@ class Rich4VitaApp {
     if (this.rt && this.rtPauseRect && input.hitTap(this.rtPauseRect.x, this.rtPauseRect.y, this.rtPauseRect.w, this.rtPauseRect.h)) {
       input.consumeTap();
       this.rtPaused = !this.rtPaused;
+      if (this.rtPaused && this.game) {
+        this.game.rtNow = this.rt.now;
+        writeAutoSave(this.game, null);
+        this.rtLastAutoSaveDay = this.game.daysElapsed;
+        this.rtLastAutoSaveMs = host.now();
+      }
       audio.ui('click');
       return;
     }
@@ -4398,9 +4618,13 @@ class Rich4VitaApp {
 
   private cachedWeather(g: Game): ReturnType<typeof todayWeather> | null {
     if (prefs.weather === 2) return null;
-    const key = `${g.date}|${g.settings.mapId}|${g.settings.seed}`;
-    if (key !== this.weatherCacheKey) {
-      this.weatherCacheKey = key;
+    const dt = g.date;
+    const mid = g.settings.mapId;
+    const sd = g.settings.seed;
+    if (dt !== this.weatherCacheDate || mid !== this.weatherCacheMap || sd !== this.weatherCacheSeed) {
+      this.weatherCacheDate = dt;
+      this.weatherCacheMap = mid;
+      this.weatherCacheSeed = sd;
       this.weatherCacheVal = todayWeather(g);
     }
     return this.weatherCacheVal;
@@ -4909,14 +5133,12 @@ class Rich4VitaApp {
       }
     }
 
-    // Animated golden diagonal glint sweep every 2.6s (exact casino-square.css sqm-glint!)
+    // Animated golden diagonal glint sweep every 2.6s (exact casino-square.css sqm-glint, algebraically clipped = 0 stencil passes!)
     const glintU = (nowMs % 2600) / 2600;
     if (glintU < 0.45) {
       const p = glintU / 0.45;
       const sx = gx - 40 + p * (gw + 80);
-      draw.pushClip(gx + 2, gy + 2, gw - 4, gh - 4);
-      draw.fillPoly4(sx, gy, sx + 28, gy, sx + 4, gy + gh, sx - 24, gy + gh, argb(56, 255, 240, 190));
-      draw.popClip();
+      drawClippedGlint(sx, gy, gh, gx + 2, gy + 2, gx + gw - 2, gy + gh - 2, argb(56, 255, 240, 190));
     }
 
     // Center Flash Pill on Win / Bonus
@@ -4951,7 +5173,7 @@ class Rich4VitaApp {
     const y = isJqCal ? year(d) - year(g.settings.startDate) + 1966 : year(d);
     const m = month(d);
     const dom = day(d);
-    const wd = isJqCal ? new Date(Date.UTC(y, m - 1, dom)).getUTCDay() : weekday(d);
+    const wd = isJqCal ? utcWeekday(y, m, dom) : weekday(d);
     const isSun = wd === 0;
     const s = SIDE_SCALE;
     const seasonIdx = CAL_SEASON[Math.max(0, Math.min(11, m - 1))];
@@ -5001,8 +5223,8 @@ class Rich4VitaApp {
         }
       } else {
         // 1970s tear-off month grid (.tc-grid)
-        const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
-        const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const first = utcWeekday(y, m, 1);
+        const days = utcDaysInMonth(y, m);
         const gx0 = cx + 10;
         const gy0 = cy + headH + 8;
         const colW = (cw - 20) / 7;
@@ -5297,6 +5519,9 @@ class Rich4VitaApp {
       const ly = Math.min(SCREEN_H - listH - 10, ry + h + 4);
       draw.roundRect(lx, ly, listW, listH, 10, argb(215, 255, 255, 255));
       draw.roundRect(lx + 1.5, ly + 1.5, listW - 3, listH - 3, 8.5, argb(224, 8, 16, 48));
+      const ink12 = texts.inkMid(12, 0);
+      const tRem = T('還剩');
+      // Pass 1: All portraits/dots
       for (let i = 0; i < showN; i++) {
         const it = items[i];
         const iy = ly + 6 + i * 24;
@@ -5307,11 +5532,22 @@ class Rich4VitaApp {
         } else {
           draw.circle(lx + 16, iy + 11, 4.5, 0xffffe14a);
         }
-        const rLeft = `${T('還剩')}${it.left}${T(it.unit)}`;
+      }
+      // Pass 2: All white status descriptions batched
+      for (let i = 0; i < showN; i++) {
+        const it = items[i];
+        const iy = ly + 6 + i * 24;
+        const rLeft = `${tRem}${it.left}${T(it.unit)}`;
         const rLeftW = texts.measure(rLeft, 12, 0, false);
-        const rTxtY = Math.round(iy + 11 - texts.inkMid(12, 0));
+        const rTxtY = Math.round(iy + 11 - ink12);
+        this.rtCashValBuf[i] = rLeft;
         draw.textFit(T(it.text), lx + 30, rTxtY, listW - 44 - rLeftW, 12, 0xffffffff, 0);
-        draw.textRight(rLeft, lx + listW - 10, rTxtY, 12, 0xffffe14a, 0, false);
+      }
+      // Pass 3: All gold remaining times batched
+      for (let i = 0; i < showN; i++) {
+        const iy = ly + 6 + i * 24;
+        const rTxtY = Math.round(iy + 11 - ink12);
+        draw.textRight(this.rtCashValBuf[i], lx + listW - 10, rTxtY, 12, 0xffffe14a, 0, false);
       }
     }
     return ry + h;
@@ -5978,7 +6214,7 @@ class Rich4VitaApp {
    * Zero background box, zero per-frame allocations, strictly 2 batched GXM passes (bars -> text)!
    */
   private renderLiveEventFeed(
-    visible: { who: number; text: string; title?: string; color: number; stripe: number; at: number; visY?: number; visVy?: number; visFade?: number }[],
+    visible: LiveFeedEntry[],
     clockMs: number,
     feedX: number,
     feedY0: number,
@@ -5997,8 +6233,9 @@ class Rich4VitaApp {
     const omega = 16; // critically-damped spring (~300ms silky zero-overshoot glide)
     const sprE = Math.exp(-omega * dtS);
     const fadeK = 1 - Math.exp(-dtS * 10);
+    const curLangKey = `${lang.mode}:${lang.eraTheme}`;
 
-    // Pre-step per-line critically-damped spring Y & smoothed stepped opacity into zero-alloc scratch arrays
+    // Pre-step per-line critically-damped spring Y, stepped opacity, and cached parsed display strings
     const nVis = Math.min(visible.length, 6);
     for (let idx = 0; idx < nVis; idx++) {
       const l = visible[idx];
@@ -6031,6 +6268,39 @@ class Rich4VitaApp {
       const fadeA = Math.round(inK * timeFade * (l.visFade ?? targetPosFade) * 255);
       this.rtFeedYBuf[idx] = l.visY;
       this.rtFeedABuf[idx] = fadeA < 6 ? 0 : fadeA > 255 ? 255 : fadeA;
+
+      if (l._langKey !== curLangKey || l._omit !== omitWhoSeat) {
+        const sr = (l.stripe >> 16) & 255, sg = (l.stripe >> 8) & 255, sb = l.stripe & 255;
+        const lum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        const lift = lum < 175 ? (212 - lum) / 255 : 0.28;
+        l._br = Math.min(255, Math.round(sr + (255 - sr) * lift));
+        l._bg = Math.min(255, Math.round(sg + (255 - sg) * lift));
+        l._bb = Math.min(255, Math.round(sb + (255 - sb) * lift));
+
+        const titlePart = l.title ? `【${T(l.title)}】` : '';
+        const rawBody = T(l.text);
+        const pName = l.who >= 0 && l.who !== omitWhoSeat && g.players[l.who] ? T(g.name(l.who)) : '';
+        let whoName = '';
+        let bodyPart = '';
+        if (pName) {
+          if (rawBody.startsWith(pName)) {
+            whoName = pName;
+            const rest = rawBody.slice(pName.length).replace(/^[\s　]+/, '');
+            bodyPart = `${titlePart}${rest}`;
+          } else if (rawBody.includes(pName)) {
+            bodyPart = `${titlePart}${rawBody}`;
+          } else {
+            whoName = pName;
+            bodyPart = `${titlePart}${rawBody}`;
+          }
+        } else {
+          bodyPart = `${titlePart}${rawBody}`;
+        }
+        l._whoName = whoName;
+        l._bodyPart = bodyPart;
+        l._langKey = curLangKey;
+        l._omit = omitWhoSeat;
+      }
     }
 
     // Pass 1: ALL glowing accent bars together (zero roundRect <-> text thrashing!)
@@ -6039,65 +6309,49 @@ class Rich4VitaApp {
       if (fadeA === 0) continue;
       const l = visible[idx];
       const rowCy = Math.round(this.rtFeedYBuf[idx]);
-      const sr = (l.stripe >> 16) & 255, sg = (l.stripe >> 8) & 255, sb = l.stripe & 255;
-      const lum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-      const lift = lum < 175 ? (212 - lum) / 255 : 0.28;
-      const br = Math.min(255, Math.round(sr + (255 - sr) * lift));
-      const bg = Math.min(255, Math.round(sg + (255 - sg) * lift));
-      const bb = Math.min(255, Math.round(sb + (255 - sb) * lift));
       draw.roundRect(feedX, rowCy - 6, 4.5, 12, 2.25, argb(Math.round(fadeA * 0.72), 4, 8, 20));
-      draw.roundRect(feedX + 0.9, rowCy - 5.1, 2.7, 10.2, 1.35, argb(fadeA, br, bg, bb));
+      draw.roundRect(feedX + 0.9, rowCy - 5.1, 2.7, 10.2, 1.35, argb(fadeA, l._br!, l._bg!, l._bb!));
     }
 
-    // Pass 2: ALL broadcast text lines cleanly in shared text atlas!
+    // Pass 2a: ALL drop shadows together in shared text atlas (batch-friendly uniform shadow tint!)
     for (let idx = 0; idx < nVis; idx++) {
       const fadeA = this.rtFeedABuf[idx];
       if (fadeA === 0) continue;
       const l = visible[idx];
-      const rowCy = Math.round(this.rtFeedYBuf[idx]);
-      const sr = (l.stripe >> 16) & 255, sg = (l.stripe >> 8) & 255, sb = l.stripe & 255;
-      const cr = (l.color >> 16) & 255, cg = (l.color >> 8) & 255, cb = l.color & 255;
-      const lum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-      const lift = lum < 175 ? (212 - lum) / 255 : 0.28;
-      const br = Math.min(255, Math.round(sr + (255 - sr) * lift));
-      const bg = Math.min(255, Math.round(sg + (255 - sg) * lift));
-      const bb = Math.min(255, Math.round(sb + (255 - sb) * lift));
-
-      const titlePart = l.title ? `【${T(l.title)}】` : '';
-      const rawBody = T(l.text);
-      const pName = l.who >= 0 && l.who !== omitWhoSeat && g.players[l.who] ? T(g.name(l.who)) : '';
-      let whoName = '';
-      let bodyPart = '';
-      if (pName) {
-        if (rawBody.startsWith(pName)) {
-          whoName = pName;
-          const rest = rawBody.slice(pName.length).replace(/^[\s　]+/, '');
-          bodyPart = `${titlePart}${rest}`;
-        } else if (rawBody.includes(pName)) {
-          bodyPart = `${titlePart}${rawBody}`;
-        } else {
-          whoName = pName;
-          bodyPart = `${titlePart}${rawBody}`;
-        }
-      } else {
-        bodyPart = `${titlePart}${rawBody}`;
-      }
-
-      const txtY = Math.round(rowCy - ink12s);
+      const txtY = Math.round(Math.round(this.rtFeedYBuf[idx]) - ink12s);
       const shCol = argb(Math.round(fadeA * 0.78), 4, 8, 22);
       let tx = feedX + 9;
-      if (whoName) {
-        const nr = Math.min(255, Math.round(br * 0.65 + 90));
-        const ng = Math.min(255, Math.round(bg * 0.65 + 90));
-        const nb = Math.min(255, Math.round(bb * 0.65 + 90));
-        draw.text(whoName, tx + 1, txtY + 1, 12, shCol, 1, false);
-        const ww = draw.text(whoName, tx, txtY, 12, argb(fadeA, nr, ng, nb), 1, false);
+      if (l._whoName) {
+        const ww = draw.text(l._whoName, tx + 1, txtY + 1, 12, shCol, 1, false);
+        this.rtFeedWhoWBuf[idx] = ww;
         tx += ww + 4;
+      } else {
+        this.rtFeedWhoWBuf[idx] = 0;
       }
-      if (bodyPart) {
+      if (l._bodyPart) {
         const availW = Math.max(60, feedX + maxFeedW - tx);
-        draw.textFit(bodyPart, tx + 1, txtY + 1, availW, 12, shCol, 1, 'left', false);
-        draw.textFit(bodyPart, tx, txtY, availW, 12, argb(fadeA, cr, cg, cb), 1, 'left', false);
+        draw.textFit(l._bodyPart, tx + 1, txtY + 1, availW, 12, shCol, 1, 'left', false);
+      }
+    }
+
+    // Pass 2b: ALL colored foreground broadcast text lines in shared text atlas!
+    for (let idx = 0; idx < nVis; idx++) {
+      const fadeA = this.rtFeedABuf[idx];
+      if (fadeA === 0) continue;
+      const l = visible[idx];
+      const txtY = Math.round(Math.round(this.rtFeedYBuf[idx]) - ink12s);
+      let tx = feedX + 9;
+      if (l._whoName) {
+        const nr = Math.min(255, Math.round(l._br! * 0.65 + 90));
+        const ng = Math.min(255, Math.round(l._bg! * 0.65 + 90));
+        const nb = Math.min(255, Math.round(l._bb! * 0.65 + 90));
+        draw.text(l._whoName, tx, txtY, 12, argb(fadeA, nr, ng, nb), 1, false);
+        tx += this.rtFeedWhoWBuf[idx] + 4;
+      }
+      if (l._bodyPart) {
+        const cr = (l.color >> 16) & 255, cg = (l.color >> 8) & 255, cb = l.color & 255;
+        const availW = Math.max(60, feedX + maxFeedW - tx);
+        draw.textFit(l._bodyPart, tx, txtY, availW, 12, argb(fadeA, cr, cg, cb), 1, 'left', false);
       }
     }
   }
@@ -6172,20 +6426,26 @@ class Rich4VitaApp {
     const g = this.game;
     if (!this.rt || !g) return BAR_H + 4;
 
-    const shortMoney = (n: number): string => {
-      const a = Math.abs(n);
-      const s = n < 0 ? '-' : '';
-      if (a >= 1e8) return `${s}${(a / 1e8).toFixed(a >= 1e9 ? 1 : 2)}億`;
-      if (a >= 1e4) return `${s}${(a / 1e4).toFixed(a >= 1e6 ? 0 : 1)}萬`;
-      return `${s}${Math.round(a)}`;
-    };
-
-    this.rtRankPops = this.rtRankPops.filter(p => nowMs - p.t0 < 1300);
-    for (const pl of g.players) {
+    // In-place compaction of floating ±money popups (zero array allocations)
+    if (this.rtRankPops.length > 0) {
+      let w = 0;
+      for (let i = 0; i < this.rtRankPops.length; i++) {
+        const p = this.rtRankPops[i];
+        if (nowMs - p.t0 < 1300) {
+          if (w !== i) this.rtRankPops[w] = p;
+          w++;
+        }
+      }
+      if (w !== this.rtRankPops.length) this.rtRankPops.length = w;
+    }
+    let moneyChanged = false;
+    for (let i = 0; i < g.players.length; i++) {
+      const pl = g.players[i];
       const cur = pl.cash + pl.bank;
       const prev = this.rtRankPrevCash.get(pl.id);
-      if (prev !== undefined && prev !== cur && !pl.bankrupt) {
-        this.rtRankPops.push({ pid: pl.id, delta: cur - prev, t0: nowMs });
+      if (prev !== undefined && prev !== cur) {
+        moneyChanged = true;
+        if (!pl.bankrupt) this.rtRankPops.push({ pid: pl.id, delta: cur - prev, t0: nowMs });
       }
       this.rtRankPrevCash.set(pl.id, cur);
     }
@@ -6209,13 +6469,41 @@ class Rich4VitaApp {
       return ry0 + fh;
     }
 
-    // Zero-alloc reusable sorted player order buffer
+    // Zero-alloc cached sorted player order (re-evaluates O(N) g.wealth() on money change or every 150ms!)
     const order = this.rtOrderBuf;
-    order.length = 0;
-    for (let i = 0; i < g.players.length; i++) order.push(g.players[i]);
-    order.sort(
-      (a, b) => Number(a.bankrupt) - Number(b.bankrupt) || Number(g.isBeggar(a)) - Number(g.isBeggar(b)) || g.wealth(b) - g.wealth(a),
-    );
+    if (moneyChanged || order.length !== g.players.length || nowMs >= this.rtRankSortNextMs) {
+      this.rtRankSortNextMs = nowMs + 150;
+      order.length = 0;
+      let hum = 0;
+      let cpu = 0;
+      for (let i = 0; i < g.players.length; i++) {
+        const pl = g.players[i];
+        order.push(pl);
+        const wl = pl.bankrupt ? -1 : g.wealth(pl);
+        this.rtWealthBuf[pl.id] = wl;
+        if (g.coop && !pl.bankrupt) {
+          if (pl.human) hum += wl;
+          else cpu += wl;
+        }
+      }
+      this.rtCoopHum = hum;
+      this.rtCoopCpu = cpu;
+      // Insertion sort (N <= 8 -> zero comparator closure overhead, O(N) when already sorted!)
+      for (let i = 1; i < order.length; i++) {
+        const cur = order[i];
+        const curRank = (cur.bankrupt ? 2 : g.isBeggar(cur) ? 1 : 0);
+        const curW = this.rtWealthBuf[cur.id];
+        let j = i - 1;
+        while (j >= 0) {
+          const prev = order[j];
+          const prevRank = (prev.bankrupt ? 2 : g.isBeggar(prev) ? 1 : 0);
+          if (prevRank < curRank || (prevRank === curRank && this.rtWealthBuf[prev.id] >= curW)) break;
+          order[j + 1] = prev;
+          j--;
+        }
+        order[j + 1] = cur;
+      }
+    }
     const nOrd = order.length;
     const dense = nOrd > 4;
     const rw = 134;
@@ -6325,14 +6613,7 @@ class Rich4VitaApp {
     const valRight = rx + rw - 7;
 
     if (g.coop) {
-      let hum = 0, cpu = 0;
-      for (let i = 0; i < g.players.length; i++) {
-        const pl = g.players[i];
-        if (pl.bankrupt) continue;
-        if (pl.human) hum += g.wealth(pl);
-        else cpu += g.wealth(pl);
-      }
-      draw.textFit(T(`我${shortMoney(hum)} 敵${shortMoney(cpu)}`), rx + 5, Math.round(ry0 + pad + 9 - ink10), rw - 10, 10, 0xffffef96, 0, 'center');
+      draw.textFit(T(`我${shortMoney(this.rtCoopHum)} 敵${shortMoney(this.rtCoopCpu)}`), rx + 5, Math.round(ry0 + pad + 9 - ink10), rw - 10, 10, 0xffffef96, 0, 'center');
     }
     // 3a. Gold rank numbers (non-bankrupt grouped together)
     for (let i = 0; i < nOrd; i++) {
@@ -6480,8 +6761,14 @@ class Rich4VitaApp {
       }
       const remSec = Math.max(0, Math.ceil((len ? len - rt.now : rt.now) / 1000));
       const late = len > 0 && remSec <= 60;
-      const capStr = `${len ? '剩 ' : ''}${Math.floor(remSec / 60)}:${String(remSec % 60).padStart(2, '0')}`;
-      const capW = Math.max(66, Math.ceil(texts.measure(capStr, 12, 0, false)) + 18);
+      const swKey = (remSec << 1) | (len ? 1 : 0);
+      if (swKey !== this.rtSwKey) {
+        this.rtSwKey = swKey;
+        this.rtSwStr = `${len ? '剩 ' : ''}${Math.floor(remSec / 60)}:${String(remSec % 60).padStart(2, '0')}`;
+        this.rtSwW = Math.max(66, Math.ceil(texts.measure(this.rtSwStr, 12, 0, false)) + 18);
+      }
+      const capStr = this.rtSwStr;
+      const capW = this.rtSwW;
       const capH = 22;
       const capY = SCREEN_H - 30; // bottom y = 536 (8px clean margin from screen bottom, aligned with watch bar!)
       draw.roundRect(swCx - capW * 0.5, capY, capW, capH, 11, late ? 0xffffa0a0 : 0xffffd85a);
@@ -6489,19 +6776,26 @@ class Rich4VitaApp {
       draw.textCenter(capStr, swCx, Math.round(capY + capH * 0.5 - texts.inkMid(12, 0)), 12, late ? 0xfffff2a6 : 0xffffffff, 0, false);
     }
 
-    // Pre-calculate bottom-right cooldown status pill width so bottom-left log never collides with it
+    // Pre-calculate bottom-right cooldown status pill width (10Hz quantized cache -> zero 60Hz string allocs!)
     const me = g.players[this.rtMeSeat];
     let cdText = '';
     let cdW = 0;
     if (me && !me.bankrupt && !this.turnPrompt) {
       const rollLeft = Math.max(0, rt.readyAt(this.rtMeSeat) - rt.now);
       const cardLeft = Math.max(0, rt.cardReadyAt(this.rtMeSeat) - rt.now);
-      const parts: string[] = [];
-      if (rollLeft > 0 && Number.isFinite(rollLeft)) parts.push(`冷卻 ${(rollLeft / 1000).toFixed(1)}s`);
-      if (cardLeft > 0) parts.push(`卡具 ${Math.ceil(cardLeft / 1000)}s`);
-      else parts.push('卡具可用');
-      cdText = T(parts.join(' · '));
-      cdW = Math.max(104, Math.ceil(texts.measure(cdText, 12, 0, false)) + 24);
+      const rollQ = rollLeft > 0 && Number.isFinite(rollLeft) ? Math.round(rollLeft / 100) : 0;
+      const cardS = cardLeft > 0 ? Math.ceil(cardLeft / 1000) : 0;
+      const langKey = `${lang.mode}:${lang.eraTheme}`;
+      if (rollQ !== this.rtCdRollQ || cardS !== this.rtCdCardS || langKey !== this.rtCdLangKey) {
+        this.rtCdRollQ = rollQ;
+        this.rtCdCardS = cardS;
+        this.rtCdLangKey = langKey;
+        const pCard = cardS > 0 ? `卡具 ${cardS}s` : '卡具可用';
+        this.rtCdText = T(rollQ > 0 ? `冷卻 ${(rollQ / 10).toFixed(1)}s · ${pCard}` : pCard);
+        this.rtCdW = Math.max(104, Math.ceil(texts.measure(this.rtCdText, 12, 0, false)) + 24);
+      }
+      cdText = this.rtCdText;
+      cdW = this.rtCdW;
     }
 
     // 3. Borderless Fading Realtime Event Stream + Compact Watch Filter at Top-Left (right below View Tools & Pause)
@@ -6706,21 +7000,7 @@ class Rich4VitaApp {
       const pillTop = cdText && cdW > 0 ? cdy : SCREEN_H - 8;
       const rollLeft = Math.max(0, rt.readyAt(this.rtMeSeat) - rt.now);
       if (rollLeft > 0 && Number.isFinite(rollLeft)) {
-        const COUNT_MAP: Record<number, readonly [string, string, string]> = {
-          0: ['3', '2', '1'],
-          1: ['3', '2', '1'],
-          2: ['三', '二', '一'],
-          3: ['參', '貳', '壹'],
-          4: ['三', '二', '一'],
-          5: ['III', 'II', 'I'],
-          6: ['三', '二', '一'],
-          7: ['3', '2', '1'],
-          8: ['|||', '||', '|'],
-          9: ['叁', '贰', '壹'],
-          10: ['3', '2', '1'],
-          11: ['3', '2', '1'],
-        };
-        const nums = COUNT_MAP[me.character] ?? ['3', '2', '1'];
+        const nums = RT_COUNT_MAP[me.character] ?? RT_COUNT_FALLBACK;
         const stepN = Math.max(1, Math.min(3, Math.ceil((rollLeft / Math.max(1, RT.cool)) * 3)));
         const glyph = nums[3 - stepN] ?? String(stepN);
         const charCol = CHARACTERS[me.character]?.color ?? 0x4888d8;
@@ -6764,24 +7044,40 @@ class Rich4VitaApp {
       }
     }
 
-    // 6. Incoming Realtime Alert Feed (centered cleanly in the wide open corridor between top-left 暫停 & top-right .rt-rank!)
-    const activeAlerts = this.rtAlerts.filter(a => nowMs < a.until).slice(-2);
-    const alertLeft = 194;
-    const alertRight = this.rtRankFolded ? SIDE_X - 74 : SIDE_X - 168;
-    const alertCenter = Math.round((alertLeft + alertRight) * 0.5);
-    const alertMaxW = Math.max(200, alertRight - alertLeft - 8);
-    activeAlerts.forEach((a, idx) => {
-      const ay = BAR_H + 10 + idx * 29;
-      const ah = 25;
-      const atxt = T(a.text);
-      const aw = Math.min(alertMaxW, Math.ceil(texts.measure(atxt, 12, 0, false)) + 26);
-      const ax = Math.round(alertCenter - aw * 0.5);
-      const bg = a.tone === 'good' ? argb(224, 18, 92, 48) : a.tone === 'bad' ? argb(228, 140, 24, 34) : argb(218, 18, 44, 108);
-      const bd = a.tone === 'good' ? 0xff78f4a6 : a.tone === 'bad' ? 0xffff968e : 0xff8fb8ff;
-      draw.roundRect(ax, ay, aw, ah, 12.5, bd);
-      draw.roundRect(ax + 1.4, ay + 1.4, aw - 2.8, ah - 2.8, 11.1, bg);
-      draw.textFit(atxt, ax + 10, Math.round(ay + ah * 0.5 - texts.inkMid(12, 0)), aw - 20, 12, 0xffffffff, 0, 'center', false);
-    });
+    // 6. Incoming Realtime Alert Feed (zero-alloc tail loop, centered between top-left 暫停 & top-right .rt-rank!)
+    if (this.rtAlerts.length > 0) {
+      const alertLeft = 194;
+      const alertRight = this.rtRankFolded ? SIDE_X - 74 : SIDE_X - 168;
+      const alertCenter = Math.round((alertLeft + alertRight) * 0.5);
+      const alertMaxW = Math.max(200, alertRight - alertLeft - 8);
+      const ink12 = texts.inkMid(12, 0);
+      // Find up to 2 most-recent non-expired alerts without allocating
+      let idx0 = -1;
+      let idx1 = -1;
+      for (let i = this.rtAlerts.length - 1; i >= 0; i--) {
+        if (nowMs < this.rtAlerts[i].until) {
+          if (idx1 < 0) idx1 = i;
+          else {
+            idx0 = i;
+            break;
+          }
+        }
+      }
+      const nShow = idx0 >= 0 ? 2 : idx1 >= 0 ? 1 : 0;
+      for (let k = 0; k < nShow; k++) {
+        const a = this.rtAlerts[nShow === 2 ? (k === 0 ? idx0 : idx1) : idx1];
+        const ay = BAR_H + 10 + k * 29;
+        const ah = 25;
+        const atxt = T(a.text);
+        const aw = Math.min(alertMaxW, Math.ceil(texts.measure(atxt, 12, 0, false)) + 26);
+        const ax = Math.round(alertCenter - aw * 0.5);
+        const bg = a.tone === 'good' ? argb(224, 18, 92, 48) : a.tone === 'bad' ? argb(228, 140, 24, 34) : argb(218, 18, 44, 108);
+        const bd = a.tone === 'good' ? 0xff78f4a6 : a.tone === 'bad' ? 0xffff968e : 0xff8fb8ff;
+        draw.roundRect(ax, ay, aw, ah, 12.5, bd);
+        draw.roundRect(ax + 1.4, ay + 1.4, aw - 2.8, ah - 2.8, 11.1, bg);
+        draw.textFit(atxt, ax + 10, Math.round(ay + ah * 0.5 - ink12), aw - 20, 12, 0xffffffff, 0, 'center', false);
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -6844,6 +7140,7 @@ class Rich4VitaApp {
         lo.update(dtMs, nowMs);
         if (lo.isDone) {
           this.loadingOverlay = null;
+          host.gc_hint?.();
         } else {
           if (lo.isRevealing) {
             // Board is 100% preloaded: draw complete live board & HUD underneath the smooth 280ms fade-out curtain!
@@ -6864,6 +7161,7 @@ class Rich4VitaApp {
           this.board.resetFrameClock(4);
           this.boardRevealUntil = nowMs + 180;
           this.boardRevealDur = 180;
+          host.gc_hint?.();
         }
         this.wasOpaqueOverlay = isOpaqueNow;
 

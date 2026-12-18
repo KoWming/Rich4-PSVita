@@ -39,3 +39,8 @@ typedef struct {
  *    2x2 Bayer-dithered 16-bit RGB565 (R4_IMG_RGB565), halving VRAM, upload memcpy, and GPU bandwidth! */
 uint8_t *r4_decode_image_ex(const uint8_t *raw, size_t len, const char *path_hint,
                             int allow_rgb565, int *out_w, int *out_h, int *out_fmt);
+
+/* Zero-copy R4TX helpers: validate header and decompress swizzled BC1/BC3 payload directly
+ * into a caller-owned GPU memblock without an intermediate heap allocation or memcpy. */
+int r4_decode_r4tx_hdr(const uint8_t *raw, size_t len, r4t_hdr_t *out_hdr);
+int r4_decode_r4tx_payload(const uint8_t *raw, size_t len, const r4t_hdr_t *hdr, uint8_t *dst);

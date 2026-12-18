@@ -558,6 +558,26 @@ function buildDragonBigRoad(road: readonly BaccSide[]): BigRoadCell[] {
   return cells;
 }
 
+let _baccMemoRoad: readonly BaccSide[] | null = null;
+let _baccMemoLen = -1;
+let _baccMemoTail: BaccSide | undefined = undefined;
+let _baccMemoCells: BigRoadCell[] = [];
+function buildDragonBigRoadCached(road: readonly BaccSide[]): BigRoadCell[] {
+  const n = road.length;
+  const tail = n > 0 ? road[n - 1] : undefined;
+  if (_baccMemoRoad === road && _baccMemoLen === n && _baccMemoTail === tail) {
+    return _baccMemoCells;
+  }
+  _baccMemoRoad = road;
+  _baccMemoLen = n;
+  _baccMemoTail = tail;
+  _baccMemoCells = buildDragonBigRoad(road);
+  return _baccMemoCells;
+}
+
+const _rlCos = new Float32Array(38);
+const _rlSin = new Float32Array(38);
+
 /** Upstream Dark-Glass Baccarat Road Board: stats header + 珠盤路 (莊/閒/和 beads) + dragon-tail 大路 (ties digits & pulse)! */
 function drawBaccaratRoad(x: number, y: number, w: number, h: number, road: readonly BaccSide[], nowMs = 0) {
   draw.roundRectGradV(x, y, w, h, 11, argb(218, 16, 14, 12), argb(232, 8, 7, 6));
@@ -572,6 +592,77 @@ function drawBaccaratRoad(x: number, y: number, w: number, h: number, road: read
   }
   const tCnt = n - bCnt - pCnt;
   const compact = w < 360;
+  const maxRows = 6;
+  const gy = y + 22;
+  const gh = h - 28;
+  const cellSz = Math.max(9, Math.min(compact ? 14 : 26, Math.floor(gh / maxRows)));
+  const gridH = cellSz * maxRows;
+  const pulse = 0.55 + 0.45 * Math.sin((nowMs || host.now()) * 0.008);
+
+  const beadCols = compact ? 5 : 6;
+  const bx0 = x + 8;
+  const bw = beadCols * cellSz;
+  const gx = bx0 + bw + 8;
+  const gw = Math.max(cellSz * 4, x + w - 8 - gx);
+  const bigCols = Math.max(4, Math.floor(gw / cellSz));
+  const realGw = bigCols * cellSz;
+  const totalBeadCols = Math.ceil(n / maxRows);
+  const beadStart = totalBeadCols <= beadCols ? 0 : (totalBeadCols - beadCols) * maxRows;
+  const rad = Math.max(3.5, cellSz * 0.4);
+
+  const cells = buildDragonBigRoadCached(road);
+  let maxC = -1;
+  for (let i = 0; i < cells.length; i++) if (cells[i].c > maxC) maxC = cells[i].c;
+  const off = Math.max(0, maxC + 1 - bigCols);
+
+  // Pass 1: Both dark grids + gridlines together (1 untextured batch!)
+  const gridBg = argb(120, 4, 6, 8);
+  const gridLn = argb(42, 241, 207, 115);
+  draw.rect(bx0, gy, bw, gridH, gridBg);
+  draw.rect(gx, gy, realGw, gridH, gridBg);
+  for (let c = 0; c <= beadCols; c++) draw.rect(bx0 + c * cellSz, gy, 1, gridH, gridLn);
+  for (let r = 0; r <= maxRows; r++) draw.rect(bx0, gy + r * cellSz, bw, 1, gridLn);
+  for (let c = 0; c <= bigCols; c++) draw.rect(gx + c * cellSz, gy, 1, gridH, gridLn);
+  for (let r = 0; r <= maxRows; r++) draw.rect(gx, gy + r * cellSz, realGw, 1, gridLn);
+
+  // Pass 2: ALL Bead Plate circles + Big Road pulse/rings/tie slashes (zero interleaving with text!)
+  for (let i = beadStart; i < n; i++) {
+    const idx = i - beadStart;
+    const c = Math.floor(idx / maxRows);
+    const r = idx % maxRows;
+    const cx = bx0 + (c + 0.5) * cellSz;
+    const cy = gy + (r + 0.5) * cellSz;
+    const m = road[i];
+    const col = m === 'B' ? 0xffd6242a : m === 'P' ? 0xff2266dc : 0xff1c9844;
+    if (i === n - 1) draw.circle(cx, cy, rad + 1.8 + pulse * 1.4, argb(Math.round(140 + 100 * pulse), 255, 226, 92));
+    draw.circle(cx, cy, rad, col);
+  }
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    if (cell.c < off) continue;
+    if (cell.last) {
+      const cx = gx + (cell.c - off + 0.5) * cellSz;
+      const cy = gy + (cell.r + 0.5) * cellSz;
+      draw.circle(cx, cy, rad + 1.8 + pulse * 1.4, argb(Math.round(135 + 105 * pulse), 255, 224, 82));
+    }
+  }
+  const ringTh = Math.max(1.8, cellSz * 0.14);
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    if (cell.c < off) continue;
+    const cx = gx + (cell.c - off + 0.5) * cellSz;
+    const cy = gy + (cell.r + 0.5) * cellSz;
+    draw.strokeEllipse(cx, cy, rad, rad, ringTh, cell.w === 'B' ? 0xffff424a : 0xff4694ff, 14);
+  }
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    if (cell.c < off || cell.ties <= 0) continue;
+    const cx = gx + (cell.c - off + 0.5) * cellSz;
+    const cy = gy + (cell.r + 0.5) * cellSz;
+    draw.smoothLine(cx - rad * 0.72, cy + rad * 0.72, cx + rad * 0.72, cy - rad * 0.72, 2.0, 0xff3ee074);
+  }
+
+  // Pass 3: ALL text (header + bead letters + Big Road tie counts) batched in shared text atlas!
   if (compact) {
     draw.text(`莊${bCnt}`, x + 8, y + 5, 11, 0xffff6a72, 0);
     draw.text(`閒${pCnt}`, x + 46, y + 5, 11, 0xff6cb4ff, 0);
@@ -585,68 +676,27 @@ function drawBaccaratRoad(x: number, y: number, w: number, h: number, road: read
     draw.text(`和 ${tCnt} (${pct(tCnt)})`, x + 256, y + 4, 12, 0xff5ce68a, 0);
     draw.textRight(n ? `全圖 ${n} 局` : '首局開牌後自動紀錄', x + w - 10, y + 4, 12, 0xffd9c79a, 0);
   }
-
-  const maxRows = 6;
-  const gy = y + 22;
-  const gh = h - 28;
-  const cellSz = Math.max(9, Math.min(compact ? 14 : 26, Math.floor(gh / maxRows)));
-  const gridH = cellSz * maxRows;
-  const pulse = 0.55 + 0.45 * Math.sin((nowMs || host.now()) * 0.008);
-
-  // Left: 珠盤路 (Bead Plate with 莊/閒/和 letters inside!)
-  const beadCols = compact ? 5 : 6;
-  const bx0 = x + 8;
-  const bw = beadCols * cellSz;
-  draw.rect(bx0, gy, bw, gridH, argb(120, 4, 6, 8));
-  for (let c = 0; c <= beadCols; c++) draw.rect(bx0 + c * cellSz, gy, 1, gridH, argb(42, 241, 207, 115));
-  for (let r = 0; r <= maxRows; r++) draw.rect(bx0, gy + r * cellSz, bw, 1, argb(42, 241, 207, 115));
-  const totalBeadCols = Math.ceil(n / maxRows);
-  const beadStart = totalBeadCols <= beadCols ? 0 : (totalBeadCols - beadCols) * maxRows;
-  const rad = Math.max(3.5, cellSz * 0.4);
-  for (let i = beadStart; i < n; i++) {
-    const idx = i - beadStart;
-    const c = Math.floor(idx / maxRows);
-    const r = idx % maxRows;
-    const cx = bx0 + (c + 0.5) * cellSz;
-    const cy = gy + (r + 0.5) * cellSz;
-    const m = road[i];
-    const col = m === 'B' ? 0xffd6242a : m === 'P' ? 0xff2266dc : 0xff1c9844;
-    if (i === n - 1) draw.circle(cx, cy, rad + 1.8 + pulse * 1.4, argb(Math.round(140 + 100 * pulse), 255, 226, 92));
-    draw.circle(cx, cy, rad, col);
-    if (cellSz >= 13) {
+  if (cellSz >= 13) {
+    const fs = Math.max(8, Math.round(cellSz * 0.52));
+    for (let i = beadStart; i < n; i++) {
+      const idx = i - beadStart;
+      const c = Math.floor(idx / maxRows);
+      const r = idx % maxRows;
+      const cx = bx0 + (c + 0.5) * cellSz;
+      const cy = gy + (r + 0.5) * cellSz;
+      const m = road[i];
       const ch = m === 'B' ? '莊' : m === 'P' ? '閒' : '和';
-      const fs = Math.max(8, Math.round(cellSz * 0.52));
       draw.textCenter(ch, cx, cy - fs * 0.52, fs, 0xffffffff, 0, false);
     }
   }
-
-  // Right: 大路 (Big Road with dragon tail + green tie slash & count digit + pulsing newest ring!)
-  const gx = bx0 + bw + 8;
-  const gw = Math.max(cellSz * 4, x + w - 8 - gx);
-  const bigCols = Math.max(4, Math.floor(gw / cellSz));
-  const realGw = bigCols * cellSz;
-  draw.rect(gx, gy, realGw, gridH, argb(120, 4, 6, 8));
-  for (let c = 0; c <= bigCols; c++) draw.rect(gx + c * cellSz, gy, 1, gridH, argb(42, 241, 207, 115));
-  for (let r = 0; r <= maxRows; r++) draw.rect(gx, gy + r * cellSz, realGw, 1, argb(42, 241, 207, 115));
-
-  const cells = buildDragonBigRoad(road);
-  let maxC = -1;
-  for (let i = 0; i < cells.length; i++) if (cells[i].c > maxC) maxC = cells[i].c;
-  const off = Math.max(0, maxC + 1 - bigCols);
-  for (let i = 0; i < cells.length; i++) {
-    const cell = cells[i];
-    if (cell.c < off) continue;
-    const cx = gx + (cell.c - off + 0.5) * cellSz;
-    const cy = gy + (cell.r + 0.5) * cellSz;
-    if (cell.last) draw.circle(cx, cy, rad + 1.8 + pulse * 1.4, argb(Math.round(135 + 105 * pulse), 255, 224, 82));
-    const ringCol = cell.w === 'B' ? 0xffff424a : 0xff4694ff;
-    draw.strokeEllipse(cx, cy, rad, rad, Math.max(1.8, cellSz * 0.14), ringCol, 14);
-    if (cell.ties > 0) {
-      draw.smoothLine(cx - rad * 0.72, cy + rad * 0.72, cx + rad * 0.72, cy - rad * 0.72, 2.0, 0xff3ee074);
-      if (cell.ties > 1 && cellSz >= 12) {
-        const ts = Math.max(8, Math.round(cellSz * 0.48));
-        draw.textCenter(String(cell.ties), cx, cy - ts * 0.5, ts, 0xff88ffaa, 1, false);
-      }
+  if (cellSz >= 12) {
+    const ts = Math.max(8, Math.round(cellSz * 0.48));
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (cell.c < off || cell.ties <= 1) continue;
+      const cx = gx + (cell.c - off + 0.5) * cellSz;
+      const cy = gy + (cell.r + 0.5) * cellSz;
+      draw.textCenter(String(cell.ties), cx, cy - ts * 0.5, ts, 0xff88ffaa, 1, false);
     }
   }
 }
@@ -665,14 +715,14 @@ function drawRotatedQuad4(
   const hh = h * 0.5;
   const ca = Math.cos(angleRad);
   const sa = Math.sin(angleRad);
-  const rx = (lx: number, ly: number) => cx + lx * ca - ly * sa;
-  const ry = (lx: number, ly: number) => cy + lx * sa + ly * ca;
+  const hwc = hw * ca, hws = hw * sa;
+  const hhc = hh * ca, hhs = hh * sa;
   draw.quad4v(
     texId,
-    rx(-hw, -hh), ry(-hw, -hh),
-    rx(hw, -hh), ry(hw, -hh),
-    rx(-hw, hh), ry(-hw, hh),
-    rx(hw, hh), ry(hw, hh),
+    cx - hwc + hhs, cy - hws - hhc,
+    cx + hwc + hhs, cy + hws - hhc,
+    cx - hwc - hhs, cy - hws + hhc,
+    cx + hwc - hhs, cy + hws + hhc,
     flipX ? 1 : 0, 0, flipX ? 0 : 1, 1,
     color,
   );
@@ -725,23 +775,25 @@ function drawRouletteWheel(
     draw.strokeEllipse(cx, cy, size * 0.48, size * 0.48, 4, 0xffffd25a, 24);
   }
 
-  // 2. Rotating 37-pocket European number rotor (0 green, 18 crimson red, 18 obsidian black) + pocket numbers
+  // 2. Rotating 37-pocket European number rotor batched in 3 passes (111 -> 4 GXM draws!)
   const rOut = size * 0.355;
   const rNumIn = size * 0.285;
   const rIn = size * 0.22;
   const step = (Math.PI * 2) / 37;
   const showNums = size >= 115;
   const numPx = clamp(Math.round(size * 0.042), 8, 15);
+  const baseA = wheelAngle - Math.PI * 0.5 - 0.5 * step;
+  for (let i = 0; i <= 37; i++) {
+    const a = baseA + i * step;
+    _rlCos[i] = Math.cos(a);
+    _rlSin[i] = Math.sin(a);
+  }
+  // Pass 2a: ALL 37 pocket trapezoids (1 untextured batch)
   for (let i = 0; i < 37; i++) {
     const num = WHEEL[i];
-    const a0 = wheelAngle - Math.PI * 0.5 + (i - 0.5) * step;
-    const a1 = a0 + step;
-    const c0 = Math.cos(a0);
-    const s0 = Math.sin(a0);
-    const c1 = Math.cos(a1);
-    const s1 = Math.sin(a1);
-    const isHit = num === highlightNum;
-    const col = isHit ? 0xffffd842 : num === 0 ? 0xff169044 : RED.has(num) ? 0xffc81e28 : 0xff1a1d24;
+    const c0 = _rlCos[i], s0 = _rlSin[i];
+    const c1 = _rlCos[i + 1], s1 = _rlSin[i + 1];
+    const col = num === highlightNum ? 0xffffd842 : num === 0 ? 0xff169044 : RED.has(num) ? 0xffc81e28 : 0xff1a1d24;
     draw.fillPoly4(
       cx + c0 * rOut, cy + s0 * rOut,
       cx + c1 * rOut, cy + s1 * rOut,
@@ -749,19 +801,28 @@ function drawRouletteWheel(
       cx + c0 * rIn, cy + s0 * rIn,
       col,
     );
-    draw.smoothLine(cx + c0 * rIn, cy + s0 * rIn, cx + c0 * rOut, cy + s0 * rOut, 1.0, isHit ? 0xffffffff : 0xffd8b24c);
-    if (showNums) {
-      const am = a0 + step * 0.5;
-      const nr = (rOut + rNumIn) * 0.5;
-      const nx = cx + Math.cos(am) * nr;
-      const ny = cy + Math.sin(am) * nr;
-      draw.textCenter(String(num), nx, ny - numPx * 0.52, numPx, isHit ? 0xff3a1800 : 0xfffff6d8, 0, false);
-    }
+  }
+  // Pass 2b: ALL 37 radial dividers + rings + center disc (1 untextured batch)
+  for (let i = 0; i < 37; i++) {
+    const c0 = _rlCos[i], s0 = _rlSin[i];
+    draw.smoothLine(cx + c0 * rIn, cy + s0 * rIn, cx + c0 * rOut, cy + s0 * rOut, 1.0, WHEEL[i] === highlightNum ? 0xffffffff : 0xffd8b24c);
   }
   draw.strokeEllipse(cx, cy, rOut, rOut, 1.8, 0xffffd864, 28);
   draw.strokeEllipse(cx, cy, rNumIn, rNumIn, 1.0, argb(160, 255, 224, 120), 26);
   draw.circle(cx, cy, rIn, 0xff462210);
   draw.strokeEllipse(cx, cy, rIn, rIn, 1.8, 0xffffd864, 24);
+  // Pass 2c: ALL 37 pocket numbers batched in shared text atlas
+  if (showNums) {
+    const nr = (rOut + rNumIn) * 0.5;
+    const halfStep = step * 0.5;
+    for (let i = 0; i < 37; i++) {
+      const num = WHEEL[i];
+      const am = baseA + i * step + halfStep;
+      const nx = cx + Math.cos(am) * nr;
+      const ny = cy + Math.sin(am) * nr;
+      draw.textCenter(String(num), nx, ny - numPx * 0.52, numPx, num === highlightNum ? 0xff3a1800 : 0xfffff6d8, 0, false);
+    }
+  }
 
   // 3. Rotating brass center turret
   if (turret) {
@@ -788,10 +849,8 @@ function drawCasinoBackdrop(picPath: string, x: number, y: number, w: number, h:
   draw.roundRectGradV(x, y, w, h, 24, 0xff165238, 0xff0a261c);
   const pic = bank.pic(picPath, false);
   if (pic) {
-    draw.pushClip(x + 4, y + 4, w - 8, h - 8);
     bank.drawPicInBox(picPath, x + 4, y + 4, w - 8, h - 8, 'cover');
     draw.rect(x + 4, y + 4, w - 8, h - 8, argb(scrimAlpha, 8, 14, 16));
-    draw.popClip();
   }
   draw.strokeRoundRect(x, y, w, h, 24, 3.5, 0xffffd25a);
   draw.strokeRoundRect(x + 8, y + 8, w - 16, h - 16, 18, 1.4, argb(125, 255, 224, 120));
@@ -1355,10 +1414,8 @@ function createCasinoTableModal(game: Game, ask: Record<string, unknown>, resolv
       if (phase === 'choose') {
         // 1. Left Column: Luxury Hall Card (.cs-hallcard)
         draw.roundRectGradV(CARD_X, CARD_Y, CARD_W, CARD_H, 16, argb(195, 22, 16, 10), argb(232, 6, 4, 2));
-        draw.pushClip(CARD_X + 2, CARD_Y + 2, CARD_W - 4, CARD_H - 4);
-        bank.drawPicInBox(bgPic, CARD_X, CARD_Y, CARD_W, CARD_H, 'cover', argb(115, 255, 255, 255));
-        draw.gradRectV(CARD_X, CARD_Y, CARD_W, CARD_H, argb(120, 14, 10, 6), argb(225, 6, 4, 2));
-        draw.popClip();
+        bank.drawPicInBox(bgPic, CARD_X + 2, CARD_Y + 2, CARD_W - 4, CARD_H - 4, 'cover', argb(115, 255, 255, 255));
+        draw.gradRectV(CARD_X + 2, CARD_Y + 2, CARD_W - 4, CARD_H - 4, argb(120, 14, 10, 6), argb(225, 6, 4, 2));
         draw.strokeRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 16, 1.4, argb(195, 241, 207, 115));
 
         // Hall plate + name
@@ -1436,10 +1493,8 @@ function createCasinoTableModal(game: Game, ask: Record<string, unknown>, resolv
 
         // Real Table Felt Panel (.cs-felt-l)
         draw.roundRect(PLAY_X, FELT_Y, PLAY_W, FELT_H, 18, 0xff102620);
-        draw.pushClip(PLAY_X + 2, FELT_Y + 2, PLAY_W - 4, FELT_H - 4);
-        bank.drawPicInBox(feltPic, PLAY_X, FELT_Y, PLAY_W, FELT_H, 'cover');
-        draw.rect(PLAY_X, FELT_Y, PLAY_W, FELT_H, argb(56, 0, 0, 0));
-        draw.popClip();
+        bank.drawPicInBox(feltPic, PLAY_X + 2, FELT_Y + 2, PLAY_W - 4, FELT_H - 4, 'cover');
+        draw.rect(PLAY_X + 2, FELT_Y + 2, PLAY_W - 4, FELT_H - 4, argb(56, 0, 0, 0));
         draw.strokeRoundRect(PLAY_X, FELT_Y, PLAY_W, FELT_H, 18, 1.6, argb(200, 241, 207, 115));
 
         if (gameKind === 'baccarat') {
@@ -1496,44 +1551,75 @@ function createCasinoTableModal(game: Game, ask: Record<string, unknown>, resolv
           const activeK = roulBet.kind === 'number' ? `n${roulBet.n}` : roulBet.kind === 'dozen' ? `d${roulBet.n}` : roulBet.kind;
           let chipCx = -1, chipCy = -1;
           const zOn = activeK === 'n0';
+          const dozStartX = rlX + rlZeroW + rlGap;
+          const dozSpan = 4 * rlCellW + 3 * rlGap;
+          const outSpan = 2 * rlCellW + rlGap;
+          const borderDef = argb(145, 255, 230, 160);
+          // Pass 1a: ALL cell fills together (roundRectGradV / roundRect)
           draw.roundRectGradV(rlX, rlY, rlZeroW, rlRowH * 3 + rlGap * 2, 6, 0xff1a9a50, 0xff0a5a2a);
-          draw.strokeRoundRect(rlX, rlY, rlZeroW, rlRowH * 3 + rlGap * 2, 6, zOn ? 3 : 1.1, zOn ? 0xfffff3c0 : argb(150, 255, 230, 160));
-          draw.textCenter('0', rlX + rlZeroW * 0.5, rlY + Math.round((rlRowH * 3 - 20) * 0.5), 20, 0xffffffff, 1, false);
           if (zOn) { chipCx = rlX + rlZeroW * 0.5; chipCy = rlY + (rlRowH * 3 + rlGap * 2) * 0.5; }
           for (let n = 1; n <= 36; n++) {
             const col = Math.floor((n - 1) / 3);
             const row = 2 - ((n - 1) % 3);
-            const nx = rlX + rlZeroW + rlGap + col * (rlCellW + rlGap);
+            const nx = dozStartX + col * (rlCellW + rlGap);
             const ny = rlY + row * (rlRowH + rlGap);
-            const on = activeK === `n${n}`;
             const isRed = RED.has(n);
             draw.roundRectGradV(nx, ny, rlCellW, rlRowH, 5, isRed ? 0xffc8202e : 0xff2a2a30, isRed ? 0xff8a0c16 : 0xff0c0c10);
-            draw.strokeRoundRect(nx, ny, rlCellW, rlRowH, 5, on ? 2.8 : 1, on ? 0xfffff3c0 : argb(145, 255, 230, 160));
-            draw.textCenter(String(n), nx + rlCellW * 0.5, ny + Math.round((rlRowH - 16) * 0.5), 15, 0xffffffff, 0, false);
-            if (on) { chipCx = nx + rlCellW * 0.5; chipCy = ny + rlRowH * 0.5; }
+            if (activeK === `n${n}`) { chipCx = nx + rlCellW * 0.5; chipCy = ny + rlRowH * 0.5; }
           }
-          const dozStartX = rlX + rlZeroW + rlGap;
-          const dozSpan = 4 * rlCellW + 3 * rlGap;
           for (let d = 1; d <= 3; d++) {
             const dx = dozStartX + (d - 1) * (dozSpan + rlGap);
-            const on = activeK === `d${d}`;
             draw.roundRect(dx, rlDozenY, dozSpan, rlRowH, 6, argb(145, 0, 0, 0));
-            draw.strokeRoundRect(dx, rlDozenY, dozSpan, rlRowH, 6, on ? 2.8 : 1.1, on ? 0xfffff3c0 : argb(145, 255, 230, 160));
-            draw.textCenter(`第${['一', '二', '三'][d - 1]}打`, dx + dozSpan * 0.5, rlDozenY + 6, 13, 0xfff1cf73, 0);
-            draw.textCenter('贏 2 倍', dx + dozSpan * 0.5, rlDozenY + 25, 10, 0xffe8d9a8, 0);
-            if (on) { chipCx = dx + dozSpan - 32; chipCy = rlDozenY + rlRowH * 0.5 - 4; }
+            if (activeK === `d${d}`) { chipCx = dx + dozSpan - 32; chipCy = rlDozenY + rlRowH * 0.5 - 4; }
           }
-          const outSpan = 2 * rlCellW + rlGap;
           for (let i = 0; i < RL_OUT6.length; i++) {
             const ox = dozStartX + i * (outSpan + rlGap);
             const o = RL_OUT6[i];
-            const on = activeK === o.key;
             const bgC = o.key === 'red' ? 0xffa81824 : o.key === 'black' ? 0xff1c1c22 : argb(145, 0, 0, 0);
             draw.roundRect(ox, rlOutY, outSpan, rlOutH, 6, bgC);
-            draw.strokeRoundRect(ox, rlOutY, outSpan, rlOutH, 6, on ? 2.8 : 1.1, on ? 0xfffff3c0 : argb(145, 255, 230, 160));
+            if (activeK === o.key) { chipCx = ox + outSpan * 0.5; chipCy = rlOutY + rlOutH * 0.5 - 8; }
+          }
+          // Pass 1b: ALL 46 strokeRoundRect borders in 1 single roundRingAtlas GXM draw!
+          draw.strokeRoundRect(rlX, rlY, rlZeroW, rlRowH * 3 + rlGap * 2, 6, zOn ? 3 : 1.1, zOn ? 0xfffff3c0 : argb(150, 255, 230, 160));
+          for (let n = 1; n <= 36; n++) {
+            const col = Math.floor((n - 1) / 3);
+            const row = 2 - ((n - 1) % 3);
+            const nx = dozStartX + col * (rlCellW + rlGap);
+            const ny = rlY + row * (rlRowH + rlGap);
+            const on = activeK === `n${n}`;
+            draw.strokeRoundRect(nx, ny, rlCellW, rlRowH, 5, on ? 2.8 : 1, on ? 0xfffff3c0 : borderDef);
+          }
+          for (let d = 1; d <= 3; d++) {
+            const dx = dozStartX + (d - 1) * (dozSpan + rlGap);
+            const on = activeK === `d${d}`;
+            draw.strokeRoundRect(dx, rlDozenY, dozSpan, rlRowH, 6, on ? 2.8 : 1.1, on ? 0xfffff3c0 : borderDef);
+          }
+          for (let i = 0; i < RL_OUT6.length; i++) {
+            const ox = dozStartX + i * (outSpan + rlGap);
+            const on = activeK === RL_OUT6[i].key;
+            draw.strokeRoundRect(ox, rlOutY, outSpan, rlOutH, 6, on ? 2.8 : 1.1, on ? 0xfffff3c0 : borderDef);
+          }
+          // Pass 2: ALL cell labels batched in shared text atlas!
+          draw.textCenter('0', rlX + rlZeroW * 0.5, rlY + Math.round((rlRowH * 3 - 20) * 0.5), 20, 0xffffffff, 1, false);
+          const numOffY = Math.round((rlRowH - 16) * 0.5);
+          for (let n = 1; n <= 36; n++) {
+            const col = Math.floor((n - 1) / 3);
+            const row = 2 - ((n - 1) % 3);
+            const nx = dozStartX + col * (rlCellW + rlGap);
+            const ny = rlY + row * (rlRowH + rlGap);
+            draw.textCenter(String(n), nx + rlCellW * 0.5, ny + numOffY, 15, 0xffffffff, 0, false);
+          }
+          const dozNames = ['第一打', '第二打', '第三打'];
+          for (let d = 1; d <= 3; d++) {
+            const dx = dozStartX + (d - 1) * (dozSpan + rlGap);
+            draw.textCenter(dozNames[d - 1], dx + dozSpan * 0.5, rlDozenY + 6, 13, 0xfff1cf73, 0);
+            draw.textCenter('贏 2 倍', dx + dozSpan * 0.5, rlDozenY + 25, 10, 0xffe8d9a8, 0);
+          }
+          for (let i = 0; i < RL_OUT6.length; i++) {
+            const ox = dozStartX + i * (outSpan + rlGap);
+            const o = RL_OUT6[i];
             draw.textCenter(o.label, ox + outSpan * 0.5, rlOutY + 6, 14, o.key === 'red' || o.key === 'black' ? 0xffffffff : 0xfff1cf73, 0);
             draw.textCenter('贏 1 倍', ox + outSpan * 0.5, rlOutY + 25, 10, 0xffe8d9a8, 0);
-            if (on) { chipCx = ox + outSpan * 0.5; chipCy = rlOutY + rlOutH * 0.5 - 8; }
           }
           if (chipCx >= 0) drawZoneStack(chipCx, chipCy);
         } else {
@@ -2205,33 +2291,56 @@ function createCasinoSquareModal(game: Game, ask: Record<string, unknown>, resol
         draw.strokeRoundRect(boardX, boardY, boardW, boardH, 14, 1.4, argb(120, 241, 207, 115));
 
         const activeKey = betKeyOf(curBet);
-        // Green 0 spanning 3 rows
+        // Pass 1a: ALL 0-36 + 9 Outside Bets gradient fills
         const zOn = activeKey === 'n0';
         draw.roundRectGradV(gridX, gridY, cellW, cellH * 3 + gapG * 2, 6, 0xff1a9a50, 0xff0a5a2a);
+        for (let n = 1; n <= 36; n++) {
+          const col = Math.floor((n - 1) / 3);
+          const row = 2 - ((n - 1) % 3);
+          const nx = gridX + (col + 1) * (cellW + gapG);
+          const ny = gridY + row * (cellH + gapG);
+          const isRed = RED.has(n);
+          draw.roundRectGradV(nx, ny, cellW, cellH, 5, isRed ? 0xffc8202e : 0xff2a2a30, isRed ? 0xff8a0c16 : 0xff0c0c10);
+        }
+        for (let i = 0; i < ROUL_OUT_9.length; i++) {
+          const o = ROUL_OUT_9[i];
+          const ox = gridX + i * (outW + 5);
+          draw.roundRectGradV(ox, outY, outW, outH, 8, o.bgTop, o.bgBot);
+        }
+        // Pass 1b: ALL 46 strokeRoundRect borders merged into 1 single roundRingAtlas GXM draw!
         draw.strokeRoundRect(gridX, gridY, cellW, cellH * 3 + gapG * 2, 6, zOn ? 3 : 1.2, zOn ? 0xfff1cf73 : argb(150, 255, 230, 160));
-        draw.textCenter('0', gridX + cellW * 0.5, gridY + Math.round((cellH * 3 + gapG * 2 - 20) * 0.5), 20, 0xffffffff, 1, false);
-
-        // 1..36 grid
+        const cellRim = argb(140, 255, 230, 160);
         for (let n = 1; n <= 36; n++) {
           const col = Math.floor((n - 1) / 3);
           const row = 2 - ((n - 1) % 3);
           const nx = gridX + (col + 1) * (cellW + gapG);
           const ny = gridY + row * (cellH + gapG);
           const on = activeKey === `n${n}`;
-          const isRed = RED.has(n);
-          draw.roundRectGradV(nx, ny, cellW, cellH, 5, isRed ? 0xffc8202e : 0xff2a2a30, isRed ? 0xff8a0c16 : 0xff0c0c10);
-          draw.strokeRoundRect(nx, ny, cellW, cellH, 5, on ? 3 : 1, on ? 0xfff1cf73 : argb(140, 255, 230, 160));
+          draw.strokeRoundRect(nx, ny, cellW, cellH, 5, on ? 3 : 1, on ? 0xfff1cf73 : cellRim);
+        }
+        const outRim = argb(145, 255, 230, 160);
+        for (let i = 0; i < ROUL_OUT_9.length; i++) {
+          const ox = gridX + i * (outW + 5);
+          const on = activeKey === ROUL_OUT_9[i].key;
+          draw.strokeRoundRect(ox, outY, outW, outH, 8, on ? 3 : 1.2, on ? 0xfff1cf73 : outRim);
+        }
+        // Pass 2: ALL 0-36 numbers & Outside Bet labels batched in shared text atlas!
+        draw.textCenter('0', gridX + cellW * 0.5, gridY + Math.round((cellH * 3 + gapG * 2 - 20) * 0.5), 20, 0xffffffff, 1, false);
+        for (let n = 1; n <= 36; n++) {
+          const col = Math.floor((n - 1) / 3);
+          const row = 2 - ((n - 1) % 3);
+          const nx = gridX + (col + 1) * (cellW + gapG);
+          const ny = gridY + row * (cellH + gapG);
           draw.textCenter(String(n), nx + cellW * 0.5, ny + 18, 16, 0xffffffff, 0, false);
         }
-
-        // 9 Outside Bets directly below the 0-36 grid
         for (let i = 0; i < ROUL_OUT_9.length; i++) {
           const o = ROUL_OUT_9[i];
           const ox = gridX + i * (outW + 5);
-          const on = activeKey === o.key;
-          draw.roundRectGradV(ox, outY, outW, outH, 8, o.bgTop, o.bgBot);
-          draw.strokeRoundRect(ox, outY, outW, outH, 8, on ? 3 : 1.2, on ? 0xfff1cf73 : argb(145, 255, 230, 160));
           draw.textFit(o.label, ox + 3, outY + 11, outW - 6, 14, 0xffffffff, 0, 'center');
+        }
+        for (let i = 0; i < ROUL_OUT_9.length; i++) {
+          const o = ROUL_OUT_9[i];
+          const ox = gridX + i * (outW + 5);
           draw.textCenter(o.pay, ox + outW * 0.5, outY + 34, 11, 0xffe8d9a8, 0, false);
         }
 
@@ -6648,9 +6757,7 @@ function createSsChoiceModal(game: Game, ask: SsChoiceAsk, resolve: (idx: number
       draw.roundRect(lx - 3, ly - 3, leftW + 6, picH + 6, 18, 0xffd8a842);
       draw.roundRectGradV(lx, ly, leftW, picH, 16, 0xff6ab8e2, 0xff17558c);
       if (picPath) {
-        draw.pushClip(lx, ly, leftW, picH);
         bank.drawPicInBox(picPath, lx, ly, leftW, picH, 'cover');
-        draw.popClip();
       }
       if (ask.luck) {
         const lkY = ly + picH + 20;
@@ -8796,15 +8903,23 @@ function createSlot5ShowModal(game: Game, ev: FxEvent, resolve: () => void): Mod
         const gy0 = 152;
         const chMeta = bank.frameSize('Data', 409, 0);
         const chScale = chMeta ? Math.min((cellW - 20) / Math.max(1, chMeta.w), (cellH - 20) / Math.max(1, chMeta.h)) : 1.5;
+        // Pass 1: All 12 chest cell frames & strokes (1 SDF batch!)
         for (let i = 0; i < 12; i++) {
           const cx = gx0 + (i % 6) * (cellW + gap);
           const cy = gy0 + Math.floor(i / 6) * (cellH + gap);
           const opened = chestOpen[i] >= 0;
           const missed = chestMissed.has(i);
           const foc = phase === 'chest-pick' && !opened && i === chestFocus;
-          const wig = !opened ? Math.sin(nowMs * 0.008 + i * 0.65) * 0.07 : 0;
           draw.roundRect(cx, cy, cellW, cellH, 14, opened && !missed ? argb(145, 255, 200, 72) : argb(42, 255, 210, 100));
           draw.strokeRoundRect(cx, cy, cellW, cellH, 14, foc ? 3 : opened && !missed ? 2.4 : 1, foc ? 0xfffff6b8 : opened && !missed ? 0xffffd24a : argb(75, 241, 207, 115));
+        }
+        // Pass 2: All 12 chest sprites (1 sprite texture batch!)
+        for (let i = 0; i < 12; i++) {
+          const cx = gx0 + (i % 6) * (cellW + gap);
+          const cy = gy0 + Math.floor(i / 6) * (cellH + gap);
+          const opened = chestOpen[i] >= 0;
+          const missed = chestMissed.has(i);
+          const wig = !opened ? Math.sin(nowMs * 0.008 + i * 0.65) * 0.07 : 0;
           const chTint = missed ? argb(150, 115, 110, 105) : 0xffffffff;
           const cCenterX = cx + cellW * 0.5;
           const cCenterY = cy + cellH * 0.5 + (opened && !missed ? 8 : 0);
@@ -8813,10 +8928,15 @@ function createSlot5ShowModal(game: Game, ev: FxEvent, resolve: () => void): Mod
           } else {
             bank.drawSpriteInBox('Data', 409, 0, cx + 10, cy + (opened && !missed ? 18 : 10), cellW - 20, cellH - 20, chTint, false, 'contain');
           }
-          if (opened) {
-            const pTxt = fmtCasino(game, chestOpen[i] * stake);
-            draw.textCenter(pTxt, cx + cellW * 0.5, cy + (missed ? 40 : 12), missed ? 14 : 18, missed ? 0xff9a8a6a : 0xfffff3b0, missed ? 0 : 2, false);
-          }
+        }
+        // Pass 3: All opened chest prize labels (1 text atlas batch!)
+        for (let i = 0; i < 12; i++) {
+          if (chestOpen[i] < 0) continue;
+          const cx = gx0 + (i % 6) * (cellW + gap);
+          const cy = gy0 + Math.floor(i / 6) * (cellH + gap);
+          const missed = chestMissed.has(i);
+          const pTxt = fmtCasino(game, chestOpen[i] * stake);
+          draw.textCenter(pTxt, cx + cellW * 0.5, cy + (missed ? 40 : 12), missed ? 14 : 18, missed ? 0xff9a8a6a : 0xfffff3b0, missed ? 0 : 2, false);
         }
         draw.textCenter(fmtCasino(game, chestTotal), SCREEN_W * 0.5, 424, 38, 0xffffffff, 2, false);
       }
@@ -8839,19 +8959,29 @@ function createSlot5ShowModal(game: Game, ev: FxEvent, resolve: () => void): Mod
         const sliceCols = [0xffb3121e, 0xff1a1a20, 0xffc8901a, 0xff0c6a34];
 
         draw.softGlowCircle(wCx, wCy, R + 36, 0xffc850, 120, false);
+        const wBaseA = rot - Math.PI * 0.5 - 0.5 * perRad;
+        // Pass 1: All wheel wedges (1 untextured batch)
         for (let i = 0; i < nSlices; i++) {
           const val = Slot5.WHEEL[i];
-          const a0 = rot - Math.PI * 0.5 + (i - 0.5) * perRad;
+          const a0 = wBaseA + i * perRad;
           const a1 = a0 + perRad;
           const isSp = typeof val !== 'number';
           const col = phase === 'wheel-done' && i === wh.stop ? 0xffffdf58 : isSp ? 0xff7a1ac8 : sliceCols[i % 4];
           draw.fillTri(wCx, wCy, wCx + Math.cos(a0) * R, wCy + Math.sin(a0) * R, wCx + Math.cos(a1) * R, wCy + Math.sin(a1) * R, col);
+        }
+        // Pass 2: All radial dividers + outer golden rim (1 untextured batch)
+        for (let i = 0; i < nSlices; i++) {
+          const a0 = wBaseA + i * perRad;
           draw.smoothLine(wCx, wCy, wCx + Math.cos(a0) * R, wCy + Math.sin(a0) * R, 1.8, 0xfff6da86);
-          const am = (a0 + a1) * 0.5;
+        }
+        draw.strokeEllipse(wCx, wCy, R, R, 8, 0xfff1cf73, 36);
+        // Pass 3: All slice prize labels (1 text atlas batch)
+        for (let i = 0; i < nSlices; i++) {
+          const val = Slot5.WHEEL[i];
+          const am = wBaseA + (i + 0.5) * perRad;
           const lbl = val === 'FREE' ? '免費10局' : val === 'MINI' ? 'MINI' : fmtCasino(game, val * stake);
           draw.textCenter(lbl, wCx + Math.cos(am) * (R * 0.68), wCy + Math.sin(am) * (R * 0.68) - 7, 12, phase === 'wheel-done' && i === wh.stop ? 0xff3a1800 : 0xfffff6d8, 1, false);
         }
-        draw.strokeEllipse(wCx, wCy, R, R, 8, 0xfff1cf73, 36);
         // Center Data#399 福神 sprite!
         bank.drawSpriteInBox('Data', 399, 0, wCx - 58, wCy - 64, 116, 116, 0xffffffff, false, 'contain');
         // Top gold pointer triangle (silky SDF!)
@@ -10148,37 +10278,44 @@ export function createRemakeFxModal(
         const drumW = 34 * scale;
         const drumH = 44 * scale;
         draw.roundRect(wLeft - 4, machCy - drumH * 0.5 - 3, drumW * 5 + 8, drumH + 6, 8, 0xff1c1008);
-        // Smooth vertical drum ribbon scrolling per digit (1:1 casino.ts:1242-1266!)
+        // Smooth vertical drum ribbon scrolling per digit (batched into 1 outer clip instead of 5 stencil passes!)
+        const drumY = machCy - drumH * 0.5;
+        const rw = drumW - 4;
+        for (let i = 0; i < 5; i++) {
+          const locked = i === 4 || i < stoppedCnt;
+          const rx = wLeft + i * drumW + 2;
+          draw.roundRectGradV(rx, drumY, rw, drumH, 6, locked ? 0xfffffce8 : 0xffe4dcd0, locked ? 0xfff0d494 : 0xffc6bcb0);
+        }
+        draw.pushClip(wLeft, drumY, drumW * 5, drumH);
         for (let i = 0; i < 5; i++) {
           const isZero = i === 4;
           const locked = isZero || i < stoppedCnt;
           const rx = wLeft + i * drumW + 2;
-          const ry = machCy - drumH * 0.5;
-          const rw = drumW - 4;
-          draw.roundRectGradV(rx, ry, rw, drumH, 6, locked ? 0xfffffce8 : 0xffe4dcd0, locked ? 0xfff0d494 : 0xffc6bcb0);
-          draw.pushClip(rx, ry, rw, drumH);
           if (isZero) {
-            draw.textCenter('0', rx + rw * 0.5, ry + 11, 28, 0xff7a5a28, 0, false);
+            draw.textCenter('0', rx + rw * 0.5, drumY + 11, 28, 0xff7a5a28, 0, false);
           } else {
             const mod = i === 0 ? topD0 + 1 : 10;
             if (locked) {
               const settleT = clamp((nowMs - stopTimes[i]) / 160, 0, 1);
               const bounceY = Math.sin(settleT * Math.PI) * 5 * (1 - settleT);
-              draw.textCenter(String(digits[i]), rx + rw * 0.5, ry + 11 + bounceY, 28, 0xff281608, 0, false);
+              draw.textCenter(String(digits[i]), rx + rw * 0.5, drumY + 11 + bounceY, 28, 0xff281608, 0, false);
             } else {
-              // Continuous vertical scrolling ribbon of adjacent digits
               const pos = ((nowMs - t0) * 0.022 + i * 2.3) % mod;
               const base = Math.floor(pos);
               const frac = pos - base;
               for (let k = -1; k <= 1; k++) {
                 const dig = (base + k + mod * 4) % mod;
-                const dy = ry + 11 + (k - frac) * drumH * 0.86;
+                const dy = drumY + 11 + (k - frac) * drumH * 0.86;
                 draw.textCenter(String(dig), rx + rw * 0.5, dy, 28, argb(205, 42, 24, 10), 0, false);
               }
             }
           }
-          draw.popClip();
-          draw.strokeRoundRect(rx, ry, rw, drumH, 6, 1.5, locked ? 0xffffb820 : 0xff786248);
+        }
+        draw.popClip();
+        for (let i = 0; i < 5; i++) {
+          const locked = i === 4 || i < stoppedCnt;
+          const rx = wLeft + i * drumW + 2;
+          draw.strokeRoundRect(rx, drumY, rw, drumH, 6, 1.5, locked ? 0xffffb820 : 0xff786248);
         }
         bank.drawSprite('Panel', 67, landedAt > 0 ? 2 : 3, machCx + 97 * scale, machCy - 80 * scale, scale);
       },
@@ -13076,9 +13213,7 @@ export function createRemakeFxModal(
         draw.roundRect(x - 6, y - 6, w + 12, h + 12, 10, 0xfff3e2b8);
         draw.roundRect(x - 3, y - 3, w + 6, h + 6, 9, rimCol);
         draw.roundRect(x, y, w, h, 8, 0xffe9d3a6);
-        draw.pushClip(x, y, w, h);
         bank.drawPicInBox('maps/remake/jiqing/paper-kraft.png', x, y, w, h, 'cover');
-        draw.popClip();
 
         // Header: Portrait + Location + Crimson/Charcoal Tag (.jqc-head)
         if (pl) {
@@ -13094,9 +13229,7 @@ export function createRemakeFxModal(
           const px = x + 16, pw = w - 32, ph = 204;
           draw.roundRect(px - 2, ty - 2, pw + 4, ph + 4, 6, rimCol);
           draw.roundRect(px, ty, pw, ph, 5, 0xfffff7e0);
-          draw.pushClip(px + 3, ty + 3, pw - 6, ph - 6);
           bank.drawPicInBox(artPic, px + 3, ty + 3, pw - 6, ph - 6, 'cover');
-          draw.popClip();
           ty += ph + 10;
         }
         // Dashed cream narrative box (.jqc-line)

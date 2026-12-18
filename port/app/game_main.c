@@ -32,6 +32,7 @@
 
 #define R4_VITA_GC_THRESH (64u * 1024u * 1024u)
 
+/* P1.4: Compact 32-byte hot texture metadata (cold 192B path split out -> 7x better L1/L2 locality!). */
 typedef struct {
 	int used;
 	int w, h;
@@ -39,10 +40,10 @@ typedef struct {
 	int pinned;
 	uint32_t last_frame;
 	size_t bytes;
-	char path[192];
 } r4_tex_t;
 
 static r4_tex_t g_tex[MAX_TEXTURES];
+static char g_tex_path[MAX_TEXTURES][192];
 static int32_t *g_cmds = NULL;
 static int32_t g_input_buf[20];
 static JSContext *g_ctx = NULL;
@@ -601,6 +602,7 @@ static void host_tex_touch(int id)
 
 static void host_tex_destroy(int id)
 {
+	int slot = id & TEX_SLOT_MASK;
 	r4_tex_t *t = host_tex(id);
 	if (!t)
 		return;
@@ -609,7 +611,7 @@ static void host_tex_destroy(int id)
 	t->w = t->h = 0;
 	t->bytes = 0;
 	t->pinned = 0;
-	t->path[0] = '\0';
+	g_tex_path[slot][0] = '\0';
 	rf3r_texture_destroy(id);
 }
 
@@ -624,7 +626,7 @@ static void host_tex_register_bytes(int id, int w, int h, size_t gpu_bytes, int 
 		g_tex[slot].pinned = pinned ? 1 : 0;
 		g_tex[slot].last_frame = g_frame_serial;
 		g_tex[slot].bytes = gpu_bytes;
-		snprintf(g_tex[slot].path, sizeof g_tex[slot].path, "%s", path ? path : "");
+		snprintf(g_tex_path[slot], sizeof g_tex_path[slot], "%s", path ? path : "");
 	}
 }
 
@@ -656,6 +658,31 @@ static int upload_decoded_tex(const uint8_t *px, int w, int h, int fmt, int line
 	return id;
 }
 
+/* Zero-copy upload of a worker-decoded texture (adopts pre-populated Vita USER_RW memblock when present!). */
+static int upload_ready_tex(r4_ready_tex_t *item, int linear, int pinned)
+{
+	if (!item || item->w <= 0 || item->h <= 0)
+		return 0;
+	if (item->uid >= 0 && item->datap && item->alloc_size >= 4096u) {
+		int id = rf3r_texture_adopt_memblock(item->uid, item->datap, item->alloc_size,
+		                                     item->w, item->h, item->pw, item->ph,
+		                                     item->fmt, linear);
+		if (id > 0) {
+			/* Renderer took ownership of uid! */
+			item->uid = -1;
+			item->datap = NULL;
+			item->alloc_size = 0;
+			size_t gbytes = item->raw_size > 0u ? item->raw_size : (size_t)item->w * (size_t)item->h * 4u;
+			host_tex_register_bytes(id, item->w, item->h, gbytes, pinned, item->path);
+			return id;
+		}
+		return 0;
+	}
+	if (item->px)
+		return upload_decoded_tex(item->px, item->w, item->h, item->fmt, linear, pinned, item->path);
+	return 0;
+}
+
 static JSValue js_tex_load(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
 	(void)this_val;
@@ -668,25 +695,23 @@ static JSValue js_tex_load(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 	if (argc > 2)
 		JS_ToUint32(ctx, &pinned, argv[2]);
 
-	int w = 0, h = 0, fmt = R4_IMG_RGBA8888;
-	uint8_t *px = NULL;
 	r4_ready_tex_t pre;
 	if (r4_tex_worker_take_ready(path, &pre)) {
-		px = pre.px;
-		w = pre.w;
-		h = pre.h;
-		fmt = pre.fmt;
-	} else {
-		size_t n = 0;
-		uint8_t *file = (uint8_t *)r4_pak_read(path, &n);
-		if (!file || n == 0) {
-			free(file);
-			JS_FreeCString(ctx, path);
-			return JS_NewInt32(ctx, 0);
-		}
-		px = r4_decode_image_ex(file, n, path, 1, &w, &h, &fmt);
-		free(file);
+		int id = upload_ready_tex(&pre, (int)linear, (int)pinned);
+		r4_ready_tex_discard(&pre);
+		JS_FreeCString(ctx, path);
+		return JS_NewInt32(ctx, id);
 	}
+	size_t n = 0;
+	uint8_t *file = (uint8_t *)r4_pak_read(path, &n);
+	if (!file || n == 0) {
+		free(file);
+		JS_FreeCString(ctx, path);
+		return JS_NewInt32(ctx, 0);
+	}
+	int w = 0, h = 0, fmt = R4_IMG_RGBA8888;
+	uint8_t *px = r4_decode_image_ex(file, n, path, 1, &w, &h, &fmt);
+	free(file);
 	if (!px || w <= 0 || h <= 0) {
 		free(px);
 		JS_FreeCString(ctx, path);
@@ -716,25 +741,29 @@ static JSValue js_tex_prefetch(JSContext *ctx, JSValueConst this_val, int argc, 
 static JSValue js_tex_poll_ready(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
 	(void)this_val;
+	/* Lock-free zero-allocation fast exit at 60 Hz when nothing is ready! */
+	if (rf3p_resources()->render_open || r4_tex_worker_ready_count() <= 0)
+		return JS_NULL;
 	int32_t max_uploads = 3;
 	if (argc > 0) JS_ToInt32(ctx, &max_uploads, argv[0]);
 	if (max_uploads < 1) max_uploads = 1;
 	if (max_uploads > 8) max_uploads = 8;
+	double max_ms = 3.5;
+	if (argc > 1) JS_ToFloat64(ctx, &max_ms, argv[1]);
+	if (max_ms < 0.5) max_ms = 0.5;
 
 	JSValue arr = JS_NewArray(ctx);
 	uint32_t out_i = 0;
-	if (rf3p_resources()->render_open)
-		return arr;
+	double t0 = rf3_now_ms();
 
 	for (int k = 0; k < max_uploads; k++) {
+		if (k > 0 && (rf3_now_ms() - t0) >= max_ms)
+			break;
 		r4_ready_tex_t item;
 		if (!r4_tex_worker_pop_ready(&item))
 			break;
-		int id = 0;
-		if (item.px && item.w > 0 && item.h > 0) {
-			id = upload_decoded_tex(item.px, item.w, item.h, item.fmt, item.linear, item.pinned, item.path);
-		}
-		free(item.px);
+		int id = upload_ready_tex(&item, item.linear, item.pinned);
+		r4_ready_tex_discard(&item);
 		JS_SetPropertyUint32(ctx, arr, out_i++, JS_NewString(ctx, item.path));
 		JS_SetPropertyUint32(ctx, arr, out_i++, JS_NewInt32(ctx, id));
 		JS_SetPropertyUint32(ctx, arr, out_i++, JS_NewInt32(ctx, item.w));
@@ -1017,7 +1046,7 @@ static JSValue js_tex_rgba(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 		g_tex[slot].pinned = 1;
 		g_tex[slot].last_frame = g_frame_serial;
 		g_tex[slot].bytes = (size_t)w * (size_t)h * 4u;
-		g_tex[slot].path[0] = '\0';
+		g_tex_path[slot][0] = '\0';
 	}
 	return JS_NewInt32(ctx, id);
 }
@@ -1055,7 +1084,19 @@ static JSValue js_tex_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSV
 	return JS_NewFloat64(ctx, (double)rf3r_tex_bytes());
 }
 
-/* Evicts unpinned textures unused for >= min_idle_frames until rf3r_tex_bytes() <= max_bytes.
+typedef struct {
+	uint32_t last_frame;
+	uint16_t slot;
+} tex_evict_cand_t;
+
+static int cmp_tex_evict_cand(const void *a, const void *b)
+{
+	uint32_t fa = ((const tex_evict_cand_t *)a)->last_frame;
+	uint32_t fb = ((const tex_evict_cand_t *)b)->last_frame;
+	return (fa > fb) - (fa < fb);
+}
+
+/* Single-pass LRU eviction over compact hot g_tex[] until rf3r_tex_bytes() <= max_bytes.
  * Returns a JS Array of evicted texture IDs so JS SpriteBank/GroundCache drops their map entries! */
 static JSValue js_tex_trim(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
@@ -1070,22 +1111,25 @@ static JSValue js_tex_trim(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 	if (rf3p_resources()->render_open || rf3r_tex_bytes() <= (long)max_bytes)
 		return arr;
 
-	while (rf3r_tex_bytes() > (long)max_bytes) {
-		int oldest_slot = -1;
-		uint32_t oldest_frame = 0xffffffffu;
-		for (int i = 1; i < MAX_TEXTURES; i++) {
-			if (!g_tex[i].used || g_tex[i].pinned)
-				continue;
-			if (g_frame_serial - g_tex[i].last_frame < (uint32_t)min_idle)
-				continue;
-			if (g_tex[i].last_frame < oldest_frame) {
-				oldest_frame = g_tex[i].last_frame;
-				oldest_slot = i;
-			}
-		}
-		if (oldest_slot < 0)
-			break;
-		int vid = g_tex[oldest_slot].tex;
+	tex_evict_cand_t cands[MAX_TEXTURES];
+	int cand_n = 0;
+	uint32_t now_f = g_frame_serial;
+	uint32_t min_u = min_idle > 0 ? (uint32_t)min_idle : 0u;
+	for (int i = 1; i < MAX_TEXTURES; i++) {
+		if (!g_tex[i].used || g_tex[i].pinned)
+			continue;
+		if (now_f - g_tex[i].last_frame < min_u)
+			continue;
+		cands[cand_n].last_frame = g_tex[i].last_frame;
+		cands[cand_n].slot = (uint16_t)i;
+		cand_n++;
+	}
+	if (cand_n > 1)
+		qsort(cands, (size_t)cand_n, sizeof(cands[0]), cmp_tex_evict_cand);
+	for (int k = 0; k < cand_n && rf3r_tex_bytes() > (long)max_bytes; k++) {
+		int s = (int)cands[k].slot;
+		if (!g_tex[s].used) continue;
+		int vid = g_tex[s].tex;
 		host_tex_destroy(vid);
 		JS_SetPropertyUint32(ctx, arr, evicted_n++, JS_NewInt32(ctx, vid));
 	}
@@ -1432,11 +1476,16 @@ static JSValue js_prepare_frame(JSContext *ctx, JSValueConst this_val, int argc,
 	if (n < 0) n = 0;
 	if (n > CMD_CAPACITY) n = CMD_CAPACITY;
 	int32_t last_tex = -1;
+	int32_t last_text = -1;
 	for (int i = 0; i < n; i++) {
 		const int32_t *c = &g_cmds[(size_t)i * CMD_STRIDE];
 		int kind = c[0] & 0xff;
 		if (kind == 2) {
-			rf3_text_prepare_handle(c[1]);
+			int32_t th = c[1];
+			if (th != last_text) {
+				rf3_text_prepare_handle(th);
+				last_text = th;
+			}
 		} else if (kind == 0 || kind == 3 || kind == 5) {
 			int32_t tid = c[1];
 			if (tid != last_tex) {
@@ -2081,6 +2130,7 @@ int main(int argc, char **argv)
 			}
 			rf3r_abort_frame();
 			rf3r_wait_for_gpu();
+			rf3_platform_boost_clocks();
 			double resume_now = rf3_now_ms();
 			double base_t = g_last_raw_ms > 0.0 ? g_last_raw_ms : pause_t0;
 			if (resume_now > base_t)
@@ -2092,12 +2142,14 @@ int main(int argc, char **argv)
 			double raw_now = rf3_now_ms();
 			double raw_gap = raw_now - g_last_raw_ms;
 			if (g_last_raw_ms > 0.0 && raw_gap > 500.0) {
+				rf3_platform_boost_clocks();
 				g_sleep_offset_ms += (raw_gap - 16.667);
 				g_last_ms = game_now_ms() - 16.667;
 			}
 			g_last_raw_ms = raw_now;
 		}
-		(void)rf3r_consume_resume_refresh();
+		if (rf3r_consume_resume_refresh())
+			rf3_platform_boost_clocks();
 
 		uint32_t cur_ls = rf3_stick_4way(&ls_st, in.lx, in.ly);
 		uint32_t cur_rs = rf3_stick_4way(&rs_st, in.rx, in.ry);

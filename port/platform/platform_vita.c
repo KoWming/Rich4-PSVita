@@ -37,6 +37,15 @@ void rf3_log(const char *fmt, ...)
 	sceClibPrintf("%s\n", buf);
 }
 
+void rf3_platform_boost_clocks(void)
+{
+	/* Unlock full official PS Vita hardware clocks: 2x GPU (222MHz), 2x BUS (222MHz), 1.5x XBAR (166MHz). */
+	scePowerSetArmClockFrequency(444);
+	scePowerSetBusClockFrequency(222);
+	scePowerSetGpuClockFrequency(222);
+	scePowerSetGpuXbarClockFrequency(166);
+}
+
 int rf3_platform_init(rf3_platform_t *p, const char *title, int w, int h)
 {
 	(void)title;
@@ -46,11 +55,7 @@ int rf3_platform_init(rf3_platform_t *p, const char *title, int w, int h)
 	vita_runtime_init();
 	/* Dedicate User Core 0 exclusively to QuickJS-ng + GXM command submission (audio=Core 1, decoders=Core 2). */
 	vita_pin_thread_to_core(0);
-	/* Unlock full official PS Vita hardware clocks: 2x GPU (222MHz), 2x BUS (222MHz), 1.5x XBAR (166MHz). */
-	scePowerSetArmClockFrequency(444);
-	scePowerSetBusClockFrequency(222);
-	scePowerSetGpuClockFrequency(222);
-	scePowerSetGpuXbarClockFrequency(166);
+	rf3_platform_boost_clocks();
 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 	rf3r_init(w, h);
@@ -107,11 +112,8 @@ void rf3_platform_poll(rf3_platform_t *p, rf3_input_t *in)
 		in->touch_x = tx < 0 ? 0 : (tx > 959 ? 959 : tx);
 		in->touch_y = ty < 0 ? 0 : (ty > 543 ? 543 : ty);
 	}
-	/* M58/M76: keep Vita display/suspend timer alive during touch/stick-only play or auto-explore. */
-	if (in->held || in->touch_active ||
-	    fabsf(in->lx) > 0.35f || fabsf(in->ly) > 0.35f ||
-	    fabsf(in->rx) > 0.35f || fabsf(in->ry) > 0.35f ||
-	    (++g_power_tick_cnt % 60u) == 0u)
+	/* M58/M76: keep Vita display/suspend timer alive at ~0.5 Hz (avoids 60 Hz kernel IPC overhead). */
+	if ((++g_power_tick_cnt % 120u) == 0u)
 		sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
 	p->now_ms = rf3_now_ms();
 }

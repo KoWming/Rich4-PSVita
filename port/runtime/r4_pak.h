@@ -16,3 +16,7 @@ int r4_pak_exists(const char *rel_path);
 // Returns a malloc'd buffer (with an extra trailing NUL byte appended at buf[size],
 // not counted in *out_size, so both binary decoders and C string/JSON parsers are safe!).
 void *r4_pak_read(const char *rel_path, size_t *out_size);
+
+// Reads an asset directly into a reusable caller-owned scratch buffer (grows via realloc only as needed).
+// Returns pointer to *scratch on success (zero malloc/free per texture in background worker!).
+uint8_t *r4_pak_read_into(const char *rel_path, uint8_t **scratch, size_t *scratch_cap, size_t *out_size);

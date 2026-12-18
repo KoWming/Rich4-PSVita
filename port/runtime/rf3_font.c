@@ -40,6 +40,19 @@ static int g_nsizes = 0;
 static rf3_glyph_t *g_glyphs = NULL;
 static int g_nglyphs = 0;
 static const rf3_glyph_t *g_ascii_glyph[FONT_MAX_SIZES][128]; /* M88: O(1) ASCII glyph LUT */
+#define GLYPH_CACHE_BITS 12
+#define GLYPH_CACHE_SIZE (1u << GLYPH_CACHE_BITS)
+#define GLYPH_CACHE_MASK (GLYPH_CACHE_SIZE - 1u)
+typedef struct {
+	uint32_t key; /* (cp << 4) | size_idx, 0 = empty (ASCII uses g_ascii_glyph) */
+	const rf3_glyph_t *g;
+} glyph_cache_entry_t;
+static glyph_cache_entry_t g_glyph_cache[GLYPH_CACHE_SIZE]; /* P1.3: O(1) CJK L1 glyph cache */
+static uint32_t g_inv_alpha_q16[256]; /* P1.3: zero-divide reciprocal LUT for Cortex-A9 */
+static const float g_nibble_f[16] = {
+	0.0f, 17.0f, 34.0f, 51.0f, 68.0f, 85.0f, 102.0f, 119.0f,
+	136.0f, 153.0f, 170.0f, 187.0f, 204.0f, 221.0f, 238.0f, 255.0f
+};
 static const rf3_glyph_t g_nl_sentinel; /* sentinel pointer representing a newline in cached runs */
 static int g_atlas_w = 0, g_atlas_h = 0;
 static int g_atlas_bpp = 4; /* 4 for RFTA v2 RGBA, 1 for RFTA v3 L4A4 */
@@ -256,6 +269,10 @@ int rf3_font_init(const char *bin_path)
 	g_atlas_bpp = bpp;
 	g_atlas_px = keep;
 	memset(g_ascii_glyph, 0, sizeof(g_ascii_glyph));
+	memset(g_glyph_cache, 0, sizeof(g_glyph_cache));
+	g_inv_alpha_q16[0] = 0;
+	for (uint32_t a = 1; a < 256u; a++)
+		g_inv_alpha_q16[a] = (65536u + a - 1u) / a;
 	memset(g_size_cjk, 0, sizeof(g_size_cjk));
 	for (int i = 0; i < nglyphs; i++) {
 		if (g_glyphs[i].size < FONT_MAX_SIZES) {
@@ -405,9 +422,14 @@ static const rf3_glyph_t *find_glyph(uint32_t cp, int size_idx)
 {
 	if (cp < 128u && (unsigned int)size_idx < FONT_MAX_SIZES)
 		return g_ascii_glyph[size_idx][cp];
+	uint32_t key = (cp << 4) | ((uint32_t)size_idx & 0x0fu);
+	uint32_t slot = (key * 2654435761u) >> (32 - GLYPH_CACHE_BITS);
+	if (g_glyph_cache[slot].key == key)
+		return g_glyph_cache[slot].g;
+	const rf3_glyph_t *found = NULL;
 	int lo = 0, hi = g_nglyphs - 1, mid;
 	while (lo <= hi) {
-		mid = (lo + hi) / 2;
+		mid = (lo + hi) >> 1;
 		uint32_t c = g_glyphs[mid].cp;
 		if (c < cp)
 			lo = mid + 1;
@@ -415,15 +437,17 @@ static const rf3_glyph_t *find_glyph(uint32_t cp, int size_idx)
 			hi = mid - 1;
 		else {
 			for (int i = mid; i >= 0 && g_glyphs[i].cp == cp; i--)
-				if (g_glyphs[i].size == size_idx)
-					return &g_glyphs[i];
-			for (int i = mid; i < g_nglyphs && g_glyphs[i].cp == cp; i++)
-				if (g_glyphs[i].size == size_idx)
-					return &g_glyphs[i];
-			return NULL;
+				if (g_glyphs[i].size == size_idx) { found = &g_glyphs[i]; break; }
+			if (!found) {
+				for (int i = mid + 1; i < g_nglyphs && g_glyphs[i].cp == cp; i++)
+					if (g_glyphs[i].size == size_idx) { found = &g_glyphs[i]; break; }
+			}
+			break;
 		}
 	}
-	return NULL;
+	g_glyph_cache[slot].key = key;
+	g_glyph_cache[slot].g = found;
+	return found;
 }
 
 /* UTF-8 decoder: returns the codepoint and advances *p safely without reading past NUL. */
@@ -514,25 +538,6 @@ static const rf3_glyph_t *find_glyph_fb(uint32_t cp, int si)
 	return g;
 }
 
-/* Measures one line (no newline handling). */
-static float line_width(const char *s, int si, int req, float ks, float k)
-{
-	float w = 0.0f;
-	while (*s) {
-		uint32_t cp = utf8_next(&s);
-		if (cp == '\r' || cp == '\n')
-			break;
-		const rf3_glyph_t *g = find_glyph_fb(cp, si);
-		if (g) {
-			float gks = (g->size == si) ? ks : size_scale(g->size, req);
-			w += adv_of(g) * gks;
-		} else {
-			w += (float)g_sizes[si].px * k * 0.5f;
-		}
-	}
-	return w;
-}
-
 typedef struct {
 	float w, h, line_height, line_spacing;
 	int lines;
@@ -546,21 +551,29 @@ static text_layout_t layout_text(const char *s, int px, int stroke, float line_s
 	int req = dev_px(px);
 	float ks = size_scale(si, req);
 	float k = glyph_scale(si, req);
+	float fallback_w = (float)g_sizes[si].px * k * 0.5f;
 	text_layout_t layout = {0.0f, 0.0f, design_line_height(px, stroke, si), 0.0f, 1};
 	layout.line_spacing = normalize_line_spacing(line_spacing, layout.line_height);
 	const char *p = s;
-	while (1) {
-		float w = line_width(p, si, req, ks, k);
-		if (w > layout.w)
-			layout.w = w;
-		while (*p && *p != '\n' && *p != '\r')
-			utf8_next(&p);
-		if (!*p)
-			break;
-		uint32_t cp = (uint8_t)*p++;
-		text_newline(cp, &p);
-		layout.lines++;
+	float cur_w = 0.0f;
+	while (*p) {
+		uint32_t cp = utf8_next(&p);
+		if (text_newline(cp, &p)) {
+			if (cur_w > layout.w) layout.w = cur_w;
+			cur_w = 0.0f;
+			layout.lines++;
+			continue;
+		}
+		const rf3_glyph_t *g = find_glyph_fb(cp, si);
+		if (g) {
+			float gks = (g->size == si) ? ks : size_scale(g->size, req);
+			cur_w += adv_of(g) * gks;
+		} else {
+			cur_w += fallback_w;
+		}
 	}
+	if (cur_w > layout.w)
+		layout.w = cur_w;
 	if (layout.lines == 1 && layout.line_spacing == 0.0f)
 		layout.line_height = ((float)line_height_idx(si) * ks) / g_scale;
 	layout.h = layout.line_height * (float)layout.lines;
@@ -657,8 +670,8 @@ static inline void read_atlas_la(int ax, int ay, float *out_l, float *out_a)
 {
 	if (g_atlas_bpp == 1) {
 		uint8_t la = g_atlas_px[(size_t)ay * (size_t)g_atlas_w + (size_t)ax];
-		*out_l = (float)((la >> 4) * 17u);
-		*out_a = (float)((la & 0x0fu) * 17u);
+		*out_l = g_nibble_f[la >> 4];
+		*out_a = g_nibble_f[la & 0x0fu];
 	} else {
 		const uint8_t *p = &g_atlas_px[((size_t)ay * (size_t)g_atlas_w + (size_t)ax) * 4u];
 		*out_l = (float)p[0];
@@ -673,9 +686,13 @@ static inline void blend_glyph_px(uint8_t *dst, uint8_t l, uint32_t a)
 	if (a == 255 || dstr == 0) {
 		dst[0] = l; dst[1] = l; dst[2] = l; dst[3] = (uint8_t)a;
 	} else {
-		uint32_t outa = a + (dstr * (255u - a)) / 255u;
+		/* Exact div-by-255 + Q16 reciprocal LUT: zero hardware-emulated divides on Cortex-A9! */
+		uint32_t t = dstr * (255u - a);
+		uint32_t da = (t + 1u + (t >> 8)) >> 8;
+		uint32_t outa = a + da;
 		if (outa == 0) return;
-		uint32_t v0 = ((uint32_t)l * a * 255u + (uint32_t)dst[0] * dstr * (255u - a)) / (outa * 255u);
+		if (outa > 255u) outa = 255u;
+		uint32_t v0 = (((uint32_t)l * a + (uint32_t)dst[0] * da) * g_inv_alpha_q16[outa]) >> 16;
 		uint8_t lv = (uint8_t)(v0 > 255u ? 255u : v0);
 		dst[0] = lv; dst[1] = lv; dst[2] = lv;
 		dst[3] = (uint8_t)outa;
@@ -778,19 +795,24 @@ static void compose_run(const char *utf8, int px, int stroke, float line_spacing
 		if (run_g != stack_g) free(run_g);
 		return;
 	}
-	uint8_t *buf = (uint8_t *)calloc((size_t)bw * (size_t)bh, 4);
-	if (!buf) {
-		if (run_g != stack_g) free(run_g);
-		return;
-	}
-	/* For unstroked glyphs (all pixels white RGB=255), pre-fill empty pixels with
-	 * (255,255,255,0) so GPU filtering never blends black fringes into edges. */
+	uint8_t *buf;
+	size_t npix = (size_t)bw * (size_t)bh;
 	if (g_sizes[si].stroke == 0) {
-		size_t npix = (size_t)bw * (size_t)bh;
-		for (size_t i = 0; i < npix; i++) {
-			buf[i * 4 + 0] = 255;
-			buf[i * 4 + 1] = 255;
-			buf[i * 4 + 2] = 255;
+		/* For unstroked glyphs (all pixels white RGB=255), pre-fill with (255,255,255,0)
+		 * via 32-bit word writes so GPU filtering never blends black fringes into edges. */
+		buf = (uint8_t *)malloc(npix * 4u);
+		if (!buf) {
+			if (run_g != stack_g) free(run_g);
+			return;
+		}
+		uint32_t *p32 = (uint32_t *)buf;
+		for (size_t i = 0; i < npix; i++)
+			p32[i] = 0x00ffffffu;
+	} else {
+		buf = (uint8_t *)calloc(npix, 4u);
+		if (!buf) {
+			if (run_g != stack_g) free(run_g);
+			return;
 		}
 	}
 
@@ -821,134 +843,194 @@ static void compose_run(const char *utf8, int px, int stroke, float line_spacing
 			if (sh < 1) sh = 1;
 
 			if (sw == g->w && sh == g->h) {
-				/* Exact 1:1 native baked bitmap copy (zero resampling!) */
-				for (int y = 0; y < sh; y++) {
-					int ty = dy + y;
-					if (ty < 0 || ty >= bh) continue;
-					int sy = g->y + y;
-					if (sy < 0 || sy >= g_atlas_h) continue;
-					const uint8_t *src_row = &g_atlas_px[(size_t)sy * (size_t)g_atlas_w * (size_t)g_atlas_bpp];
-					uint8_t *dst_row = &buf[(size_t)ty * (size_t)bw * 4u];
-					for (int x = 0; x < sw; x++) {
-						int tx = dx + x;
-						if (tx < 0 || tx >= bw) continue;
-						int sx = g->x + x;
-						if (sx < 0 || sx >= g_atlas_w) continue;
-						uint8_t l; uint32_t a;
-						if (g_atlas_bpp == 1) {
-							uint8_t la = src_row[sx];
-							l = (uint8_t)((la >> 4) * 17u);
-							a = (uint32_t)((la & 0x0fu) * 17u);
-						} else {
-							const uint8_t *sp = src_row + (size_t)sx * 4u;
-							l = sp[0]; a = sp[3];
+				/* Exact 1:1 native baked bitmap copy with pre-clipped spans & hoisted bpp check! */
+				int y0 = 0, y1 = sh;
+				if (dy < 0) y0 = -dy;
+				if (g->y + y0 < 0) y0 = -g->y;
+				if (dy + y1 > bh) y1 = bh - dy;
+				if (g->y + y1 > g_atlas_h) y1 = g_atlas_h - g->y;
+				int x0 = 0, x1 = sw;
+				if (dx < 0) x0 = -dx;
+				if (g->x + x0 < 0) x0 = -g->x;
+				if (dx + x1 > bw) x1 = bw - dx;
+				if (g->x + x1 > g_atlas_w) x1 = g_atlas_w - g->x;
+				if (x0 < x1 && y0 < y1) {
+					if (g_atlas_bpp == 1) {
+						for (int y = y0; y < y1; y++) {
+							const uint8_t *src_row = &g_atlas_px[(size_t)(g->y + y) * (size_t)g_atlas_w + (size_t)g->x];
+							uint8_t *dst_row = &buf[((size_t)(dy + y) * (size_t)bw + (size_t)dx) * 4u];
+							for (int x = x0; x < x1; x++) {
+								uint8_t la = src_row[x];
+								uint32_t a = (uint32_t)((la & 0x0fu) * 17u);
+								if (a) blend_glyph_px(dst_row + (size_t)x * 4u, (uint8_t)((la >> 4) * 17u), a);
+							}
 						}
-						blend_glyph_px(dst_row + (size_t)tx * 4u, l, a);
+					} else {
+						for (int y = y0; y < y1; y++) {
+							const uint8_t *src_row = &g_atlas_px[((size_t)(g->y + y) * (size_t)g_atlas_w + (size_t)g->x) * 4u];
+							uint8_t *dst_row = &buf[((size_t)(dy + y) * (size_t)bw + (size_t)dx) * 4u];
+							for (int x = x0; x < x1; x++) {
+								const uint8_t *sp = src_row + (size_t)x * 4u;
+								if (sp[3]) blend_glyph_px(dst_row + (size_t)x * 4u, sp[0], sp[3]);
+							}
+						}
 					}
 				}
 			} else if (sw <= g->w && sh <= g->h) {
-				/* True 2D premultiplied area-box downsampling: preserves 100% of thin CJK strokes! */
+				/* True 2D premultiplied area-box downsampling with hoisted X span tables! */
 				float scale_x = (float)g->w / (float)sw;
 				float scale_y = (float)g->h / (float)sh;
 				float inv_area = 1.0f / (scale_x * scale_y);
-				for (int y = 0; y < sh; y++) {
-					int ty = dy + y;
-					if (ty < 0 || ty >= bh) continue;
-					float sy0 = (float)y * scale_y;
-					float sy1 = (float)(y + 1) * scale_y;
-					int iy0 = (int)floorf(sy0);
-					int iy1 = (int)ceilf(sy1) - 1;
-					if (iy0 < 0) iy0 = 0;
-					if (iy1 >= g->h) iy1 = g->h - 1;
-					uint8_t *dst_row = &buf[(size_t)ty * (size_t)bw * 4u];
-					for (int x = 0; x < sw; x++) {
-						int tx = dx + x;
-						if (tx < 0 || tx >= bw) continue;
-						float sx0 = (float)x * scale_x;
-						float sx1 = (float)(x + 1) * scale_x;
-						int ix0 = (int)floorf(sx0);
-						int ix1 = (int)ceilf(sx1) - 1;
-						if (ix0 < 0) ix0 = 0;
-						if (ix1 >= g->w) ix1 = g->w - 1;
-						float sum_a = 0.0f, sum_la = 0.0f;
-						for (int iy = iy0; iy <= iy1; iy++) {
-							float oy0 = (float)iy > sy0 ? (float)iy : sy0;
-							float oy1 = (float)(iy + 1) < sy1 ? (float)(iy + 1) : sy1;
-							float wy = oy1 - oy0;
-							if (wy <= 0.0f) continue;
-							int ay = g->y + iy;
-							if (ay < 0 || ay >= g_atlas_h) continue;
-							for (int ix = ix0; ix <= ix1; ix++) {
-								float ox0 = (float)ix > sx0 ? (float)ix : sx0;
-								float ox1 = (float)(ix + 1) < sx1 ? (float)(ix + 1) : sx1;
-								float w = (ox1 - ox0) * wy;
-								if (w <= 0.0f) continue;
-								int ax = g->x + ix;
-								if (ax < 0 || ax >= g_atlas_w) continue;
-								float sl, sa;
-								read_atlas_la(ax, ay, &sl, &sa);
-								sum_a += sa * w;
-								sum_la += sl * sa * w;
-							}
+				int x0 = dx < 0 ? -dx : 0;
+				int x1 = dx + sw > bw ? bw - dx : sw;
+				int y0 = dy < 0 ? -dy : 0;
+				int y1 = dy + sh > bh ? bh - dy : sh;
+				if (x0 < x1 && y0 < y1) {
+					int h_ix0[128], h_ix1[128];
+					float h_sx0[128], h_sx1[128];
+					int use_hoist = (sw <= 128);
+					if (use_hoist) {
+						for (int x = x0; x < x1; x++) {
+							float sx0 = (float)x * scale_x;
+							float sx1 = (float)(x + 1) * scale_x;
+							int ix0 = (int)floorf(sx0);
+							int ix1 = (int)ceilf(sx1) - 1;
+							if (ix0 < 0) ix0 = 0;
+							if (ix1 >= g->w) ix1 = g->w - 1;
+							h_sx0[x] = sx0; h_sx1[x] = sx1;
+							h_ix0[x] = ix0; h_ix1[x] = ix1;
 						}
-						float fa = sum_a * inv_area;
-						if (fa < 1.0f) continue;
-						float fl = sum_a > 0.001f ? (sum_la / sum_a) : 255.0f;
-						uint32_t ia = (uint32_t)(fa + 0.5f);
-						if (ia > 255u) ia = 255u;
-						uint32_t il = (uint32_t)(fl + 0.5f);
-						if (il > 255u) il = 255u;
-						blend_glyph_px(dst_row + (size_t)tx * 4u, (uint8_t)il, ia);
+					}
+					for (int y = y0; y < y1; y++) {
+						float sy0 = (float)y * scale_y;
+						float sy1 = (float)(y + 1) * scale_y;
+						int iy0 = (int)floorf(sy0);
+						int iy1 = (int)ceilf(sy1) - 1;
+						if (iy0 < 0) iy0 = 0;
+						if (iy1 >= g->h) iy1 = g->h - 1;
+						uint8_t *dst_row = &buf[(size_t)(dy + y) * (size_t)bw * 4u];
+						for (int x = x0; x < x1; x++) {
+							float sx0, sx1;
+							int ix0, ix1;
+							if (use_hoist) {
+								sx0 = h_sx0[x]; sx1 = h_sx1[x];
+								ix0 = h_ix0[x]; ix1 = h_ix1[x];
+							} else {
+								sx0 = (float)x * scale_x;
+								sx1 = (float)(x + 1) * scale_x;
+								ix0 = (int)floorf(sx0);
+								ix1 = (int)ceilf(sx1) - 1;
+								if (ix0 < 0) ix0 = 0;
+								if (ix1 >= g->w) ix1 = g->w - 1;
+							}
+							float sum_a = 0.0f, sum_la = 0.0f;
+							for (int iy = iy0; iy <= iy1; iy++) {
+								float oy0 = (float)iy > sy0 ? (float)iy : sy0;
+								float oy1 = (float)(iy + 1) < sy1 ? (float)(iy + 1) : sy1;
+								float wy = oy1 - oy0;
+								if (wy <= 0.0f) continue;
+								int ay = g->y + iy;
+								if (ay < 0 || ay >= g_atlas_h) continue;
+								for (int ix = ix0; ix <= ix1; ix++) {
+									float ox0 = (float)ix > sx0 ? (float)ix : sx0;
+									float ox1 = (float)(ix + 1) < sx1 ? (float)(ix + 1) : sx1;
+									float w = (ox1 - ox0) * wy;
+									if (w <= 0.0f) continue;
+									int ax = g->x + ix;
+									if (ax < 0 || ax >= g_atlas_w) continue;
+									float sl, sa;
+									read_atlas_la(ax, ay, &sl, &sa);
+									sum_a += sa * w;
+									sum_la += sl * sa * w;
+								}
+							}
+							float fa = sum_a * inv_area;
+							if (fa < 1.0f) continue;
+							float fl = sum_a > 0.001f ? (sum_la / sum_a) : 255.0f;
+							uint32_t ia = (uint32_t)(fa + 0.5f);
+							if (ia > 255u) ia = 255u;
+							uint32_t il = (uint32_t)(fl + 0.5f);
+							if (il > 255u) il = 255u;
+							blend_glyph_px(dst_row + (size_t)(dx + x) * 4u, (uint8_t)il, ia);
+						}
 					}
 				}
 			} else {
-				/* Smooth 2D premultiplied bilinear interpolation (clamped strictly inside glyph cell!) */
+				/* Smooth 2D premultiplied bilinear interpolation with hoisted X coordinates! */
 				float scale_x = (float)g->w / (float)sw;
 				float scale_y = (float)g->h / (float)sh;
-				for (int y = 0; y < sh; y++) {
-					int ty = dy + y;
-					if (ty < 0 || ty >= bh) continue;
-					float fy = ((float)y + 0.5f) * scale_y - 0.5f;
-					int iy0 = (int)floorf(fy);
-					int iy1 = iy0 + 1;
-					float wy1 = fy - (float)iy0;
-					float wy0 = 1.0f - wy1;
-					if (iy0 < 0) iy0 = 0;
-					if (iy0 >= g->h) iy0 = g->h - 1;
-					if (iy1 < 0) iy1 = 0;
-					if (iy1 >= g->h) iy1 = g->h - 1;
-					int ay0 = g->y + iy0, ay1 = g->y + iy1;
-					if (ay0 < 0 || ay0 >= g_atlas_h || ay1 < 0 || ay1 >= g_atlas_h) continue;
-					uint8_t *dst_row = &buf[(size_t)ty * (size_t)bw * 4u];
-					for (int x = 0; x < sw; x++) {
-						int tx = dx + x;
-						if (tx < 0 || tx >= bw) continue;
-						float fx = ((float)x + 0.5f) * scale_x - 0.5f;
-						int ix0 = (int)floorf(fx);
-						int ix1 = ix0 + 1;
-						float wx1 = fx - (float)ix0;
-						float wx0 = 1.0f - wx1;
-						if (ix0 < 0) ix0 = 0;
-						if (ix0 >= g->w) ix0 = g->w - 1;
-						if (ix1 < 0) ix1 = 0;
-						if (ix1 >= g->w) ix1 = g->w - 1;
-						int ax0 = g->x + ix0, ax1 = g->x + ix1;
-						if (ax0 < 0 || ax0 >= g_atlas_w || ax1 < 0 || ax1 >= g_atlas_w) continue;
-						float l00, a00, l10, a10, l01, a01, l11, a11;
-						read_atlas_la(ax0, ay0, &l00, &a00);
-						read_atlas_la(ax1, ay0, &l10, &a10);
-						read_atlas_la(ax0, ay1, &l01, &a01);
-						read_atlas_la(ax1, ay1, &l11, &a11);
-						float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
-						float fa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
-						if (fa < 1.0f) continue;
-						float fla = l00 * a00 * w00 + l10 * a10 * w10 + l01 * a01 * w01 + l11 * a11 * w11;
-						float fl = fla / fa;
-						uint32_t ia = (uint32_t)(fa + 0.5f);
-						if (ia > 255u) ia = 255u;
-						uint32_t il = (uint32_t)(fl + 0.5f);
-						if (il > 255u) il = 255u;
-						blend_glyph_px(dst_row + (size_t)tx * 4u, (uint8_t)il, ia);
+				int x0 = dx < 0 ? -dx : 0;
+				int x1 = dx + sw > bw ? bw - dx : sw;
+				int y0 = dy < 0 ? -dy : 0;
+				int y1 = dy + sh > bh ? bh - dy : sh;
+				if (x0 < x1 && y0 < y1) {
+					int h_ax0[128], h_ax1[128];
+					float h_wx0[128], h_wx1[128];
+					int use_hoist = (sw <= 128);
+					if (use_hoist) {
+						for (int x = x0; x < x1; x++) {
+							float fx = ((float)x + 0.5f) * scale_x - 0.5f;
+							int ix0 = (int)floorf(fx);
+							int ix1 = ix0 + 1;
+							float wx1 = fx - (float)ix0;
+							if (ix0 < 0) ix0 = 0;
+							if (ix0 >= g->w) ix0 = g->w - 1;
+							if (ix1 < 0) ix1 = 0;
+							if (ix1 >= g->w) ix1 = g->w - 1;
+							h_ax0[x] = g->x + ix0;
+							h_ax1[x] = g->x + ix1;
+							h_wx1[x] = wx1;
+							h_wx0[x] = 1.0f - wx1;
+						}
+					}
+					for (int y = y0; y < y1; y++) {
+						float fy = ((float)y + 0.5f) * scale_y - 0.5f;
+						int iy0 = (int)floorf(fy);
+						int iy1 = iy0 + 1;
+						float wy1 = fy - (float)iy0;
+						float wy0 = 1.0f - wy1;
+						if (iy0 < 0) iy0 = 0;
+						if (iy0 >= g->h) iy0 = g->h - 1;
+						if (iy1 < 0) iy1 = 0;
+						if (iy1 >= g->h) iy1 = g->h - 1;
+						int ay0 = g->y + iy0, ay1 = g->y + iy1;
+						if (ay0 < 0 || ay0 >= g_atlas_h || ay1 < 0 || ay1 >= g_atlas_h) continue;
+						uint8_t *dst_row = &buf[(size_t)(dy + y) * (size_t)bw * 4u];
+						for (int x = x0; x < x1; x++) {
+							int ax0, ax1;
+							float wx0, wx1;
+							if (use_hoist) {
+								ax0 = h_ax0[x]; ax1 = h_ax1[x];
+								wx0 = h_wx0[x]; wx1 = h_wx1[x];
+							} else {
+								float fx = ((float)x + 0.5f) * scale_x - 0.5f;
+								int ix0 = (int)floorf(fx);
+								int ix1 = ix0 + 1;
+								wx1 = fx - (float)ix0;
+								wx0 = 1.0f - wx1;
+								if (ix0 < 0) ix0 = 0;
+								if (ix0 >= g->w) ix0 = g->w - 1;
+								if (ix1 < 0) ix1 = 0;
+								if (ix1 >= g->w) ix1 = g->w - 1;
+								ax0 = g->x + ix0; ax1 = g->x + ix1;
+							}
+							if (ax0 < 0 || ax0 >= g_atlas_w || ax1 < 0 || ax1 >= g_atlas_w) continue;
+							float l00, a00, l10, a10, l01, a01, l11, a11;
+							read_atlas_la(ax0, ay0, &l00, &a00);
+							read_atlas_la(ax1, ay0, &l10, &a10);
+							read_atlas_la(ax0, ay1, &l01, &a01);
+							read_atlas_la(ax1, ay1, &l11, &a11);
+							float w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+							float fa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+							if (fa < 1.0f) continue;
+							float fla = l00 * a00 * w00 + l10 * a10 * w10 + l01 * a01 * w01 + l11 * a11 * w11;
+							float fl = fla / fa;
+							uint32_t ia = (uint32_t)(fa + 0.5f);
+							if (ia > 255u) ia = 255u;
+							uint32_t il = (uint32_t)(fl + 0.5f);
+							if (il > 255u) il = 255u;
+							blend_glyph_px(dst_row + (size_t)(dx + x) * 4u, (uint8_t)il, ia);
+						}
 					}
 				}
 			}
@@ -1008,7 +1090,7 @@ static uint8_t *g_sh_rgba = NULL;
 static int g_sh_tex = 0;
 static uint32_t g_sh_epoch = 1;
 static uint32_t g_sh_prep_gen = 1;
-static int g_sh_cur_x = 0, g_sh_cur_y = 0, g_sh_shelf_h = 0;
+static int g_sh_cur_x = 0, g_sh_cur_y = 0, g_sh_shelf_h = 0, g_sh_max_y = 0;
 static int g_sh_dirty_y0 = SH_ATLAS_H, g_sh_dirty_y1 = 0;
 static int g_sh_prep_handles[SH_PREP_CAP];
 static int g_sh_prep_n = 0;
@@ -1024,8 +1106,9 @@ static int sh_ensure_buf(void)
 		g_sh_rgba = (uint8_t *)calloc((size_t)SH_ATLAS_W * (size_t)SH_ATLAS_H, 4u);
 		if (!g_sh_rgba)
 			return 0;
-		g_sh_dirty_y0 = 0;
-		g_sh_dirty_y1 = SH_ATLAS_H;
+		g_sh_dirty_y0 = SH_ATLAS_H;
+		g_sh_dirty_y1 = 0;
+		g_sh_max_y = 0;
 	}
 	return 1;
 }
@@ -1058,6 +1141,7 @@ static int sh_pack_handle(handle_t *e)
 	e->sh_epoch = g_sh_epoch;
 	if (g_sh_cur_y < g_sh_dirty_y0) g_sh_dirty_y0 = g_sh_cur_y;
 	if (g_sh_cur_y + ph > g_sh_dirty_y1) g_sh_dirty_y1 = g_sh_cur_y + ph;
+	if (g_sh_cur_y + ph > g_sh_max_y) g_sh_max_y = g_sh_cur_y + ph;
 	g_sh_cur_x += pw;
 	if (ph > g_sh_shelf_h) g_sh_shelf_h = ph;
 	return 1;
@@ -1076,10 +1160,13 @@ static void sh_reset_epoch(void)
 	g_sh_cur_x = 0;
 	g_sh_cur_y = 0;
 	g_sh_shelf_h = 0;
-	if (g_sh_rgba)
-		memset(g_sh_rgba, 0, (size_t)SH_ATLAS_W * (size_t)SH_ATLAS_H * 4u);
-	g_sh_dirty_y0 = 0;
-	g_sh_dirty_y1 = SH_ATLAS_H;
+	g_sh_max_y = 0;
+	/* P0.1: Every packed cell overwrites its exact rect + 1px border (point-sampled), so we
+	 * NEVER need a 4 MiB memset or 4 MiB ring copy on epoch reset! */
+	if (g_sh_tex > 0)
+		rf3r_texture_set_valid_height(g_sh_tex, 0);
+	g_sh_dirty_y0 = SH_ATLAS_H;
+	g_sh_dirty_y1 = 0;
 }
 
 void rf3_font_upload_dirty(void)
@@ -1098,6 +1185,8 @@ void rf3_font_upload_dirty(void)
 	if (!g_sh_tex) {
 		g_sh_tex = rf3r_texture_create(g_sh_rgba, SH_ATLAS_W, SH_ATLAS_H, 0);
 		if (g_sh_tex > 0) {
+			/* P0.1: Tell renderer only [0..g_sh_max_y) is populated (not all 1024 rows!). */
+			rf3r_texture_set_valid_height(g_sh_tex, g_sh_max_y);
 			g_sh_dirty_y0 = SH_ATLAS_H;
 			g_sh_dirty_y1 = 0;
 		}

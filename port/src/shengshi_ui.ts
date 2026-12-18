@@ -1872,35 +1872,119 @@ function readSeaFigures(sea: ShengshiSeaRules, g: Game, p: Player): SeaFigures {
   };
 }
 
+/** Zero-alloc scalar memoization cache for 60Hz right-sidebar sea panel (Map 112). */
+let _seaPanelInit = false;
+let _spPid = -1, _spCash = 0, _spBank = 0, _spWealth = 0, _spRep = 0, _spUsed = 0;
+let _spHold = 0, _spSup = 0, _spKinds = 0, _spBoxes = 0, _spVil = 0, _spFinds = 0;
+let _spPts = 0, _spLoan = 0, _spQuests = 0;
+const _seaPanelData: SeaPanelData = {
+  tabs: ['資金', '船況', '收穫', '其他'],
+  rows: [
+    [
+      { label: '現　金', value: '$0', icon: `${UI_DIR}/icon-cash.png` },
+      { label: '存　款', value: '$0', icon: `${UI_DIR}/icon-bank.png` },
+      { label: '總資產', value: '$0', icon: `${UI_DIR}/icon-wealth.png` },
+    ],
+    [
+      { label: '聲　望', value: '0', icon: `${UI_DIR}/icon-rep.png` },
+      { label: '貨　倉', value: '0 / 0', icon: `${UI_DIR}/icon-hold.png` },
+      { label: '補　給', value: '0 份', icon: `${UI_DIR}/icon-supply.png` },
+    ],
+    [
+      { label: '特　產', value: '0種0箱', icon: `${UI_DIR}/icon-kinds.png` },
+      { label: '村　莊', value: '0 座', icon: `${UI_DIR}/icon-village.png` },
+      { label: '發現物', value: '0 件', icon: `${UI_DIR}/icon-report.png` },
+    ],
+    [
+      { label: '點　券', value: '0', icon: `${UI_DIR}/icon-points.png` },
+      { label: '貸　款', value: '$0', icon: `${UI_DIR}/icon-loan.png` },
+      { label: '任　務', value: `0 / ${SS_QUESTS_MAX}`, icon: `${UI_DIR}/icon-quest.png` },
+    ],
+  ],
+};
+
 /** Exact upstream sea-info.ts seaPanel(): 4 sea tabs (資金 / 船況 / 收穫 / 其他) for the right PlayerPanel. */
 export function getSeaPanelData(sea: ShengshiSeaRules, g: Game, p: Player): SeaPanelData {
-  const f = readSeaFigures(sea, g, p);
-  const cash = (n: number) => `$${numFmt(n)}`;
-  return {
-    tabs: ['資金', '船況', '收穫', '其他'],
-    rows: [
-      [
-        { label: '現　金', value: cash(f.cash), icon: `${UI_DIR}/icon-cash.png` },
-        { label: '存　款', value: cash(f.bank), icon: `${UI_DIR}/icon-bank.png` },
-        { label: '總資產', value: cash(f.wealth), icon: `${UI_DIR}/icon-wealth.png` },
-      ],
-      [
-        { label: '聲　望', value: String(f.rep), icon: `${UI_DIR}/icon-rep.png` },
-        { label: '貨　倉', value: `${f.used} / ${f.hold}`, icon: `${UI_DIR}/icon-hold.png` },
-        { label: '補　給', value: `${f.supplies} 份`, icon: `${UI_DIR}/icon-supply.png` },
-      ],
-      [
-        { label: '特　產', value: `${f.kinds}種${f.boxes}箱`, icon: `${UI_DIR}/icon-kinds.png` },
-        { label: '村　莊', value: `${f.villages.length} 座`, icon: `${UI_DIR}/icon-village.png` },
-        { label: '發現物', value: `${f.finds.length} 件`, icon: `${UI_DIR}/icon-report.png` },
-      ],
-      [
-        { label: '點　券', value: String(f.points), icon: `${UI_DIR}/icon-points.png` },
-        { label: '貸　款', value: cash(f.loan), icon: `${UI_DIR}/icon-loan.png` },
-        { label: '任　務', value: `${f.quests.length} / ${f.questsMax}`, icon: `${UI_DIR}/icon-quest.png` },
-      ],
-    ],
-  };
+  const ship = sea.ship(p);
+  let kinds = 0;
+  let boxes = 0;
+  const cargo = ship.cargo;
+  for (const k in cargo) {
+    const n = cargo[k];
+    if (n > 0) {
+      kinds++;
+      boxes += n;
+    }
+  }
+  let vCount = 0;
+  const vils = sea.s.villages;
+  for (const k in vils) {
+    if (vils[k].owner === p.id) vCount++;
+  }
+  const cash = p.cash;
+  const bank = p.bank;
+  const wealth = g.wealth(p);
+  const rep = ship.rep;
+  const used = sea.used(ship);
+  const hold = ship.hold;
+  const supplies = ship.supplies;
+  const findsCount = ship.finds.length + ship.reported.length;
+  const points = p.points;
+  const loan = p.loan;
+  const questsCount = ship.quests.length;
+
+  if (
+    _seaPanelInit &&
+    _spPid === p.id &&
+    _spCash === cash &&
+    _spBank === bank &&
+    _spWealth === wealth &&
+    _spRep === rep &&
+    _spUsed === used &&
+    _spHold === hold &&
+    _spSup === supplies &&
+    _spKinds === kinds &&
+    _spBoxes === boxes &&
+    _spVil === vCount &&
+    _spFinds === findsCount &&
+    _spPts === points &&
+    _spLoan === loan &&
+    _spQuests === questsCount
+  ) {
+    return _seaPanelData;
+  }
+
+  const r = _seaPanelData.rows;
+  if (!_seaPanelInit || _spCash !== cash) r[0][0].value = `$${numFmt(cash)}`;
+  if (!_seaPanelInit || _spBank !== bank) r[0][1].value = `$${numFmt(bank)}`;
+  if (!_seaPanelInit || _spWealth !== wealth) r[0][2].value = `$${numFmt(wealth)}`;
+  if (!_seaPanelInit || _spRep !== rep) r[1][0].value = String(rep);
+  if (!_seaPanelInit || _spUsed !== used || _spHold !== hold) r[1][1].value = `${used} / ${hold}`;
+  if (!_seaPanelInit || _spSup !== supplies) r[1][2].value = `${supplies} 份`;
+  if (!_seaPanelInit || _spKinds !== kinds || _spBoxes !== boxes) r[2][0].value = `${kinds}種${boxes}箱`;
+  if (!_seaPanelInit || _spVil !== vCount) r[2][1].value = `${vCount} 座`;
+  if (!_seaPanelInit || _spFinds !== findsCount) r[2][2].value = `${findsCount} 件`;
+  if (!_seaPanelInit || _spPts !== points) r[3][0].value = String(points);
+  if (!_seaPanelInit || _spLoan !== loan) r[3][1].value = `$${numFmt(loan)}`;
+  if (!_seaPanelInit || _spQuests !== questsCount) r[3][2].value = `${questsCount} / ${SS_QUESTS_MAX}`;
+
+  _seaPanelInit = true;
+  _spPid = p.id;
+  _spCash = cash;
+  _spBank = bank;
+  _spWealth = wealth;
+  _spRep = rep;
+  _spUsed = used;
+  _spHold = hold;
+  _spSup = supplies;
+  _spKinds = kinds;
+  _spBoxes = boxes;
+  _spVil = vCount;
+  _spFinds = findsCount;
+  _spPts = points;
+  _spLoan = loan;
+  _spQuests = questsCount;
+  return _seaPanelData;
 }
 
 /**

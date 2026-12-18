@@ -2577,7 +2577,7 @@ export class TitleAndSetupFlow {
     draw.roundRect(SCREEN_W * 0.5 - hw * 0.5, SCREEN_H - 27, hw, 21, 10.5, argb(135, 0, 18, 60));
     draw.richTextCenter(hintStr, SCREEN_W * 0.5, SCREEN_H - 25, 12, 0xffffffff, 0);
     draw.roundRect(SCREEN_W - 122, SCREEN_H - 27, 110, 21, 10.5, argb(150, 0, 18, 60));
-    draw.textCenter('PSVita v1.3.0', SCREEN_W - 67, SCREEN_H - 24, 12, 0xfffff29a, 0, false);
+    draw.textCenter('PSVita v1.3.1', SCREEN_W - 67, SCREEN_H - 24, 12, 0xfffff29a, 0, false);
   }
 
   // -------------------------------------------------------------------------

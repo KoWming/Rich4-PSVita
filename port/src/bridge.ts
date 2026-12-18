@@ -527,15 +527,19 @@ class LangManager {
   tr(s: string): string {
     if (!s) return s;
     if (this.eraTheme === 'classic' && isPureAscii(s)) return s;
-    if (this.eraTheme === 'classic' && (this.mode === 'hant' || !this.tw2cn)) return normalizeGlyphs(s);
-    let hit = this.cache.get(s);
+    const hit = this.cache.get(s);
     if (hit !== undefined) return hit;
-    if (this.cache.size > 4096) this.cache.clear();
-    let res = this.eraTheme !== 'classic' ? applyEraText(s, this.eraTheme) : s;
-    if (this.mode === 'hans' && this.tw2cn && !isPureAscii(res)) {
-      res = this.tw2cn(res);
+    if (this.cache.size >= 4096) evictMapQuarter(this.cache);
+    let res: string;
+    if (this.eraTheme === 'classic' && (this.mode === 'hant' || !this.tw2cn)) {
+      res = normalizeGlyphs(s);
+    } else {
+      res = this.eraTheme !== 'classic' ? applyEraText(s, this.eraTheme) : s;
+      if (this.mode === 'hans' && this.tw2cn && !isPureAscii(res)) {
+        res = this.tw2cn(res);
+      }
+      res = normalizeGlyphs(res);
     }
-    res = normalizeGlyphs(res);
     this.cache.set(s, res);
     return res;
   }
@@ -728,17 +732,25 @@ class TextCache {
     all.sort((a, b) => a[2].lastFrame - b[2].lastFrame);
     const targetDrop = this.totalCount - 340;
     let dropped = 0;
+    const droppedHandles = new Set<number>();
     for (let i = 0; i < all.length && dropped < targetDrop; i++) {
       const [b, k, v] = all[i];
       if (v.lastFrame === frameSerial) continue;
       host.text_free(v.handle);
+      droppedHandles.add(v.handle);
       b.delete(k);
       this.totalCount--;
       dropped++;
     }
     if (dropped > 0) {
-      this.rawBuckets.clear();
-      this.rawCount = 0;
+      for (const rb of this.rawBuckets.values()) {
+        for (const [rk, rv] of rb) {
+          if (droppedHandles.has(rv.handle)) {
+            rb.delete(rk);
+            this.rawCount--;
+          }
+        }
+      }
     }
   }
 
@@ -801,6 +813,18 @@ interface DashedBorderGeom {
   quads: Float32Array; // [x0, y0, x1, y1, x2, y2, x3, y3, ...] relative to (0, 0)
 }
 
+/* Module-hoisted numeric helpers so roundRectSide/roundRectTopLeftFlat/roundRectGradV allocate 0 closures! */
+function q16i(v: number): number {
+  return (v >= 0 ? v + 0.5 : v - 0.5) | 0;
+}
+function q16f(v: number): number {
+  return Math.round(v * 16) * 0.0625;
+}
+function sampleGradV(t: number, topCol: number, botCol: number, midCol?: number): number {
+  if (midCol === undefined) return lerpArgb(topCol, botCol, t);
+  return t < 0.55 ? lerpArgb(topCol, midCol, t / 0.55) : lerpArgb(midCol, botCol, (t - 0.55) / 0.45);
+}
+
 // ---------------------------------------------------------------------------
 // Command Buffer Writer & High-Level 2D UI / Oblique Primitives
 // ---------------------------------------------------------------------------
@@ -853,12 +877,14 @@ class DrawContext {
     return this.isLightThemeBox(sheet) ? 0 : 1;
   }
   private clipStack: ClipRect[] = [];
-  private fitCache = new Map<string, { out: string; w: number }>();
+  private fitBuckets = new Map<number, Map<string, { out: string; w: number }>>();
+  private fitCount = 0;
   private wrapCache = new Map<string, string[]>();
-  private dashedCache = new Map<string, DashedBorderGeom>();
+  private dashedCache = new Map<number, DashedBorderGeom>();
 
   clearTextCaches() {
-    this.fitCache.clear();
+    this.fitBuckets.clear();
+    this.fitCount = 0;
     this.wrapCache.clear();
   }
 
@@ -1003,24 +1029,19 @@ class DrawContext {
 
   /** Draws only the SDF rounded-square face quad of a roundedPortrait so N portraits merge into 1 single GXM draw! */
   roundedPortraitFace(charId: number, x: number, y: number, w: number, h: number, borderColor: number, tint = 0xffffffff) {
-    const ix = Math.round(x);
-    const iy = Math.round(y);
-    const iw = Math.round(w);
-    const ih = Math.round(h);
+    const ix = (x >= 0 ? x + 0.5 : x - 0.5) | 0;
+    const iy = (y >= 0 ? y + 0.5 : y - 0.5) | 0;
+    const iw = (w >= 0 ? w + 0.5 : w - 0.5) | 0;
+    const ih = (h >= 0 ? h + 0.5 : h - 0.5) | 0;
     const b = iw >= 88 ? 4 : iw >= 46 ? 3 : 2;
     const tex = bank.roundSqFacesTex;
-    const mips = bank.roundSqFaceMips;
-    const cid = String(Math.max(0, Math.min(11, charId | 0)));
-    const inW = Math.max(4, iw - b * 2);
-    const inH = Math.max(4, ih - b * 2);
-    const tier = Math.max(inW, inH) <= 58 ? 'sm' : 'lg';
-    const rec = mips?.[tier]?.[cid] ?? mips?.lg?.[cid];
+    const ci = charId < 0 ? 0 : charId > 11 ? 11 : charId | 0;
+    const inW = iw - b * 2 > 4 ? iw - b * 2 : 4;
+    const inH = ih - b * 2 > 4 ? ih - b * 2 : 4;
+    const tier = (inW > inH ? inW : inH) <= 58 ? 0 : 1;
+    const rec = bank.roundSqFaceArr[tier][ci] ?? bank.roundSqFaceArr[1][ci];
     if (tex && rec) {
-      const u0 = rec[0] / tex.w;
-      const v0 = rec[1] / tex.h;
-      const u1 = (rec[0] + rec[2]) / tex.w;
-      const v1 = (rec[1] + rec[3]) / tex.h;
-      this.quad(tex.id, ix + b, iy + b, inW, inH, u0, v0, u1, v1, tint);
+      this.quad(tex.id, ix + b, iy + b, inW, inH, rec[0] * tex.invW, rec[1] * tex.invH, (rec[0] + rec[2]) * tex.invW, (rec[1] + rec[3]) * tex.invH, tint);
       return;
     }
     bank.drawSpriteInBox('Data', 2, charId, ix + b, iy + b, inW, inH, tint);
@@ -1046,20 +1067,15 @@ class DrawContext {
     const ix = (cx >= 0 ? cx + 0.5 : cx - 0.5) | 0;
     const iy = (cy >= 0 ? cy + 0.5 : cy - 0.5) | 0;
     const ringW = r >= 24 ? 3.5 : r >= 16 ? 2.5 : r >= 10 ? 1.8 : 1.3;
-    const innerR = Math.max(4, r - ringW);
+    const innerR = r - ringW > 4 ? r - ringW : 4;
     const tex = bank.circleFacesTex;
-    const mips = bank.circleFaceMips;
     const diam = innerR * 2;
-    const cid = String(Math.max(0, Math.min(11, charId | 0)));
-    const tier = diam <= 26 ? 'sm' : diam <= 50 ? 'md' : 'lg';
-    const rec = mips?.[tier]?.[cid] ?? mips?.md?.[cid];
+    const ci = charId < 0 ? 0 : charId > 11 ? 11 : charId | 0;
+    const tier = diam <= 26 ? 0 : diam <= 50 ? 1 : 2;
+    const rec = bank.circleFaceArr[tier][ci] ?? bank.circleFaceArr[1][ci];
     if (tex && rec) {
-      const u0 = rec[0] * tex.invW;
-      const v0 = rec[1] * tex.invH;
-      const u1 = (rec[0] + rec[2]) * tex.invW;
-      const v1 = (rec[1] + rec[3]) * tex.invH;
       const drawR = innerR + 0.35;
-      this.quad(tex.id, ix - drawR, iy - drawR, drawR * 2, drawR * 2, u0, v0, u1, v1, 0xffffffff);
+      this.quad(tex.id, ix - drawR, iy - drawR, drawR * 2, drawR * 2, rec[0] * tex.invW, rec[1] * tex.invH, (rec[0] + rec[2]) * tex.invW, (rec[1] + rec[3]) * tex.invH, 0xffffffff);
       return;
     }
     const imgHalf = Math.floor(innerR * 0.69);
@@ -1072,7 +1088,7 @@ class DrawContext {
     const ix = (cx >= 0 ? cx + 0.5 : cx - 0.5) | 0;
     const iy = (cy >= 0 ? cy + 0.5 : cy - 0.5) | 0;
     const ringW = r >= 24 ? 3.5 : r >= 16 ? 2.5 : r >= 10 ? 1.8 : 1.3;
-    const innerR = Math.max(4, r - ringW);
+    const innerR = r - ringW > 4 ? r - ringW : 4;
 
     this.circle(ix, iy + 1.2, r + 1.0, argb(76, 0, 0, 0));
     this.circle(ix, iy, r, ringColor);
@@ -1090,27 +1106,23 @@ class DrawContext {
     ringColor: number,
     bgColor = 0xffffffff,
   ) {
-    const r = Math.round(radius);
-    const ix = Math.round(cx);
-    const iy = Math.round(cy);
+    const r = (radius + 0.5) | 0;
+    const ix = (cx >= 0 ? cx + 0.5 : cx - 0.5) | 0;
+    const iy = (cy >= 0 ? cy + 0.5 : cy - 0.5) | 0;
     const ringW = r >= 24 ? 3.5 : r >= 16 ? 2.5 : r >= 10 ? 1.8 : 1.3;
-    const innerR = Math.max(4, r - ringW);
+    const innerR = r - ringW > 4 ? r - ringW : 4;
 
     this.circle(ix, iy + 1.5, r + 1.0, argb(72, 0, 0, 0));
     this.circle(ix, iy, r, ringColor);
     this.circle(ix, iy, innerR, bgColor);
 
     const tex = bank.circleExprsTex;
-    const cid = Math.max(0, Math.min(11, charId | 0));
-    const eid = Math.max(0, Math.min(7, expr | 0));
-    const rec = bank.circleExprs[`${cid}-${eid}`] ?? bank.circleExprs[`${cid}-0`];
+    const cid = charId < 0 ? 0 : charId > 11 ? 11 : charId | 0;
+    const eid = expr < 0 ? 0 : expr > 7 ? 7 : expr | 0;
+    const rec = bank.circleExprArr[cid * 8 + eid] ?? bank.circleExprArr[cid * 8];
     if (tex && rec) {
-      const u0 = rec[0] / tex.w;
-      const v0 = rec[1] / tex.h;
-      const u1 = (rec[0] + rec[2]) / tex.w;
-      const v1 = (rec[1] + rec[3]) / tex.h;
       const drawR = innerR + 0.35;
-      this.quad(tex.id, ix - drawR, iy - drawR, drawR * 2, drawR * 2, u0, v0, u1, v1, 0xffffffff);
+      this.quad(tex.id, ix - drawR, iy - drawR, drawR * 2, drawR * 2, rec[0] * tex.invW, rec[1] * tex.invH, (rec[0] + rec[2]) * tex.invW, (rec[1] + rec[3]) * tex.invH, 0xffffffff);
       return;
     }
     this.circlePortrait(charId, cx, cy, radius, ringColor, bgColor);
@@ -1748,15 +1760,14 @@ class DrawContext {
     const boxId = rad <= 12 && this.skins.whiteRoundBoxSm > 0 ? this.skins.whiteRoundBoxSm : this.skins.whiteRoundBox;
     if (boxId > 0 && this.cmdCount + 6 <= CMD_CAPACITY) {
       const pad = rad * (4 / 24);
-      const q = (v: number) => ((v >= 0 ? v + 0.5 : v - 0.5) | 0);
-      const ix0 = flat === 'left' ? q(x * 16) : q((x - pad) * 16);
-      const ix1 = flat === 'left' ? ix0 : q((x + rad) * 16);
-      const ix3 = flat === 'right' ? q((x + w) * 16) : q((x + w + pad) * 16);
-      const ix2 = flat === 'right' ? ix3 : q((x + w - rad) * 16);
-      const iy0 = q((y - pad) * 16);
-      const iy1 = q((y + rad) * 16);
-      const iy2 = q((y + h - rad) * 16);
-      const iy3 = q((y + h + pad) * 16);
+      const ix0 = flat === 'left' ? q16i(x * 16) : q16i((x - pad) * 16);
+      const ix1 = flat === 'left' ? ix0 : q16i((x + rad) * 16);
+      const ix3 = flat === 'right' ? q16i((x + w) * 16) : q16i((x + w + pad) * 16);
+      const ix2 = flat === 'right' ? ix3 : q16i((x + w - rad) * 16);
+      const iy0 = q16i((y - pad) * 16);
+      const iy1 = q16i((y + rad) * 16);
+      const iy2 = q16i((y + h - rad) * 16);
+      const iy3 = q16i((y + h + pad) * 16);
       const w0 = ix1 - ix0, w1 = ix2 - ix1, w2 = ix3 - ix2;
       const h0 = iy1 - iy0, h1 = iy2 - iy1, h2 = iy3 - iy2;
       const col = color | 0;
@@ -1798,17 +1809,16 @@ class DrawContext {
     const boxId = rad <= 12 && this.skins.whiteRoundBoxSm > 0 ? this.skins.whiteRoundBoxSm : this.skins.whiteRoundBox;
     if (boxId > 0 && this.cmdCount + 10 <= CMD_CAPACITY) {
       const pad = rad * (4 / 24);
-      const q = (v: number) => ((v >= 0 ? v + 0.5 : v - 0.5) | 0);
-      const ixLFlat = q(x * 16);
-      const ixLAA = q((x - pad) * 16);
-      const ix1 = q((x + rad) * 16);
-      const ix2 = q((x + w - rad) * 16);
-      const ix3 = q((x + w + pad) * 16);
-      const iy0 = q((y - pad) * 16);
-      const iy1 = q((y + rad) * 16);
-      const iySplit = q((y + Math.max(rad, Math.min(h - rad, flatLeftH))) * 16);
-      const iy2 = q((y + h - rad) * 16);
-      const iy3 = q((y + h + pad) * 16);
+      const ixLFlat = q16i(x * 16);
+      const ixLAA = q16i((x - pad) * 16);
+      const ix1 = q16i((x + rad) * 16);
+      const ix2 = q16i((x + w - rad) * 16);
+      const ix3 = q16i((x + w + pad) * 16);
+      const iy0 = q16i((y - pad) * 16);
+      const iy1 = q16i((y + rad) * 16);
+      const iySplit = q16i((y + Math.max(rad, Math.min(h - rad, flatLeftH))) * 16);
+      const iy2 = q16i((y + h - rad) * 16);
+      const iy3 = q16i((y + h + pad) * 16);
       const w0Flat = ix1 - ixLFlat;
       const w0AA = ix1 - ixLAA;
       const w1 = ix2 - ix1;
@@ -1995,10 +2005,6 @@ class DrawContext {
     if (iw <= 0 || ih <= 0) return;
 
     const rad = Math.min(Math.round(r), Math.floor(iw * 0.5), Math.floor(ih * 0.5));
-    const sample = (t: number) => {
-      if (midCol === undefined) return lerpArgb(topCol, botCol, t);
-      return t < 0.55 ? lerpArgb(topCol, midCol, t / 0.55) : lerpArgb(midCol, botCol, (t - 0.55) / 0.45);
-    };
     if (rad <= 1 || this.circleTex <= 0) {
       if (midCol === undefined) {
         this.gradRectV(ix0, iy0, iw, ih, topCol, botCol, 12);
@@ -2010,38 +2016,37 @@ class DrawContext {
       return;
     }
 
-    const q = (v: number) => Math.round(v * 16) / 16;
     const ct =
       rad <= 7.5 && this.skins.circleSm > 0
         ? this.skins.circleSm
         : rad <= 18 && this.skins.circleMd > 0
           ? this.skins.circleMd
           : this.circleTex;
-    const x0 = q(ix0 - rad * (5 / 59));
+    const x0 = q16f(ix0 - rad * (5 / 59));
     const x1 = ix0 + rad;
     const x2 = ix3 - rad;
-    const x3 = q(ix3 + rad * (5 / 59));
-    const y0 = q(iy0 - rad * (5 / 59));
+    const x3 = q16f(ix3 + rad * (5 / 59));
+    const y0 = q16f(iy0 - rad * (5 / 59));
     const y1 = iy0 + rad;
     const y2 = iy3 - rad;
-    const y3 = q(iy3 + rad * (5 / 59));
+    const y3 = q16f(iy3 + rad * (5 / 59));
+    const invIh = 1 / Math.max(1, ih);
 
-    // Seamless vertical gradient across rounded corners (4 thin slices when rad >= 8 prevents square corner seams!)
-    const cSlices = rad >= 8 ? 4 : 1;
+    // Seamless vertical gradient across rounded corners (zero closures, minimal batch slices!)
+    const cSlices = rad >= 16 ? 3 : rad >= 8 ? 2 : 1;
     for (let s = 0; s < cSlices; s++) {
       const f0 = s / cSlices;
       const f1 = (s + 1) / cSlices;
-      const fm = (f0 + f1) * 0.5;
-      // Top-left & Top-right corner slice
       const tyA = y0 + (y1 - y0) * f0;
       const tyB = y0 + (y1 - y0) * f1;
-      const tCol = sample(Math.max(0, Math.min(1, ((tyA + tyB) * 0.5 - iy0) / Math.max(1, ih))));
+      const tt = ((tyA + tyB) * 0.5 - iy0) * invIh;
+      const tCol = sampleGradV(tt < 0 ? 0 : tt > 1 ? 1 : tt, topCol, botCol, midCol);
       this.quad(ct, x0, tyA, x1 - x0, tyB - tyA, 0, f0 * 0.5, 0.5, f1 * 0.5, tCol);
       this.quad(ct, x2, tyA, x3 - x2, tyB - tyA, 0.5, f0 * 0.5, 1, f1 * 0.5, tCol);
-      // Bottom-left & Bottom-right corner slice
       const byA = y2 + (y3 - y2) * f0;
       const byB = y2 + (y3 - y2) * f1;
-      const bCol = sample(Math.max(0, Math.min(1, ((byA + byB) * 0.5 - iy0) / Math.max(1, ih))));
+      const bt = ((byA + byB) * 0.5 - iy0) * invIh;
+      const bCol = sampleGradV(bt < 0 ? 0 : bt > 1 ? 1 : bt, topCol, botCol, midCol);
       this.quad(ct, x0, byA, x1 - x0, byB - byA, 0, 0.5 + f0 * 0.5, 0.5, 0.5 + f1 * 0.5, bCol);
       this.quad(ct, x2, byA, x3 - x2, byB - byA, 0.5, 0.5 + f0 * 0.5, 1, 0.5 + f1 * 0.5, bCol);
     }
@@ -2049,25 +2054,27 @@ class DrawContext {
     // Top & bottom center strips snapped to exact shared [x1..x2], [iy0..y1], [y2..iy3]
     const innerW = x2 - x1;
     if (innerW > 0) {
-      const tEnd = rad / Math.max(1, ih);
-      this.gradRectV(x1, iy0, innerW, rad, topCol, sample(tEnd));
-      const bStart = 1 - rad / Math.max(1, ih);
-      this.gradRectV(x1, y2, innerW, rad, sample(bStart), botCol);
+      const tEnd = rad * invIh;
+      this.gradRectV(x1, iy0, innerW, rad, topCol, sampleGradV(tEnd, topCol, botCol, midCol));
+      const bStart = 1 - rad * invIh;
+      this.gradRectV(x1, y2, innerW, rad, sampleGradV(bStart, topCol, botCol, midCol), botCol);
     }
     // Middle body gradient snapped to exact shared [y1..y2] (1 or 2 hardware Gouraud quads!)
     const innerH = y2 - y1;
     if (innerH > 0) {
-      const t1 = (y1 - iy0) / Math.max(1, ih);
-      const t2 = (y2 - iy0) / Math.max(1, ih);
+      const t1 = (y1 - iy0) * invIh;
+      const t2 = (y2 - iy0) * invIh;
+      const c1 = sampleGradV(t1, topCol, botCol, midCol);
+      const c2 = sampleGradV(t2, topCol, botCol, midCol);
       if (midCol === undefined) {
-        this.gradRectV(ix0, y1, iw, innerH, sample(t1), sample(t2));
+        this.gradRectV(ix0, y1, iw, innerH, c1, c2);
       } else {
         const yMid = iy0 + Math.round(ih * 0.55);
         if (yMid > y1 && yMid < y2) {
-          this.gradRectV(ix0, y1, iw, yMid - y1, sample(t1), midCol);
-          this.gradRectV(ix0, yMid, iw, y2 - yMid, midCol, sample(t2));
+          this.gradRectV(ix0, y1, iw, yMid - y1, c1, midCol);
+          this.gradRectV(ix0, yMid, iw, y2 - yMid, midCol, c2);
         } else {
-          this.gradRectV(ix0, y1, iw, innerH, sample(t1), sample(t2));
+          this.gradRectV(ix0, y1, iw, innerH, c1, c2);
         }
       }
     }
@@ -2212,9 +2219,9 @@ class DrawContext {
 
   dashedBorder(x: number, y: number, w: number, h: number, insetR: number, color: number, dash = 7, gap = 5, thick = 1.6) {
     if (w <= 2 || h <= 2 || thick <= 0) return;
-    const iw = Math.round(w);
-    const ih = Math.round(h);
-    const key = `${iw}|${ih}|${(insetR * 2) | 0}|${dash}|${gap}|${(thick * 10) | 0}`;
+    const iw = (w + 0.5) | 0;
+    const ih = (h + 0.5) | 0;
+    const key = (((((iw * 1024 + ih) * 128 + ((insetR * 2) | 0)) * 32 + (dash & 31)) * 32 + (gap & 31)) * 64) + (((thick * 10) | 0) & 63);
     let geom = this.dashedCache.get(key);
     if (!geom) {
       if (this.dashedCache.size >= 48) this.dashedCache.clear();
@@ -3084,7 +3091,7 @@ class DrawContext {
     return t.w;
   }
 
-  /** Truncates with '…' if wider than maxW, with optional alignment inside [x, x + maxW] (memoized!). */
+  /** Truncates with '…' if wider than maxW, with optional alignment inside [x, x + maxW] (zero-alloc 2-level cache!). */
   textFit(
     str: string,
     x: number,
@@ -3094,13 +3101,15 @@ class DrawContext {
     color = 0xffffffff,
     stroke = 1,
     align: 'left' | 'center' | 'right' = 'left',
+    translate = true,
   ): number {
     if (!str) return 0;
     const mw = maxW | 0;
-    const key = `${str}\0${mw}\0${px}\0${stroke}`;
-    let hit = this.fitCache.get(key);
+    const bKey = (mw << 9) | ((px & 63) << 3) | (stroke ? 2 : 0) | (translate ? 1 : 0);
+    let b = this.fitBuckets.get(bKey);
+    let hit = b?.get(str);
     if (!hit) {
-      const s = lang.tr(str);
+      const s = translate ? lang.tr(str) : normalizeGlyphs(str);
       if (!s) return 0;
       let out = s;
       let w = texts.measure(s, px, stroke, false);
@@ -3124,9 +3133,18 @@ class DrawContext {
         out = best;
         w = bestW;
       }
-      if (this.fitCache.size >= 1024) evictMapQuarter(this.fitCache);
+      if (this.fitCount >= 1024) {
+        this.fitBuckets.clear();
+        this.fitCount = 0;
+        b = undefined;
+      }
+      if (!b) {
+        b = new Map<string, { out: string; w: number }>();
+        this.fitBuckets.set(bKey, b);
+      }
       hit = { out, w };
-      this.fitCache.set(key, hit);
+      b.set(str, hit);
+      this.fitCount++;
     }
     const dx = align === 'center' ? x + (maxW - hit.w) * 0.5 : align === 'right' ? x + (maxW - hit.w) : x;
     return this.text(hit.out, dx, y, px, color, stroke, false);
@@ -3327,14 +3345,19 @@ class AssetBank {
 
   circleFacesTex: LoadedTex | null = null;
   circleFaceMips: Record<string, Record<string, [number, number, number, number]>> | null = null;
+  circleFaceArr: (([number, number, number, number] | undefined)[])[] = [[], [], []];
   circleExprsTex: LoadedTex | null = null;
   circleExprs: Record<string, [number, number, number, number]> = {};
+  circleExprArr: ([number, number, number, number] | undefined)[] = [];
   roundSqFacesTex: LoadedTex | null = null;
   roundSqFaceMips: Record<string, Record<string, [number, number, number, number]>> | null = null;
+  roundSqFaceArr: (([number, number, number, number] | undefined)[])[] = [[], []];
   toolbarIconTex: LoadedTex | null = null;
   toolbarIcons: Record<number, [number, number, number, number]> = {};
   kbNeonTex: LoadedTex | null = null;
   kbNeonRects: Record<string, [number, number, number, number, number, number]> | null = null;
+  private kbNeonNumMap = new Map<number, { u0: number; v0: number; u1: number; v1: number; offX: number; offY: number; ww: number; hh: number }>();
+  private kbScreenArr: ([number, number, number, number] | undefined)[] = [];
   private kbNeonTried = false;
 
   init() {
@@ -3453,6 +3476,14 @@ class AssetBank {
           mips?: Record<string, Record<string, [number, number, number, number]>>;
         };
         this.circleFaceMips = meta.mips ?? null;
+        if (meta.mips) {
+          const tiers: ('sm' | 'md' | 'lg')[] = ['sm', 'md', 'lg'];
+          for (let ti = 0; ti < 3; ti++) {
+            const tm = meta.mips[tiers[ti]];
+            if (!tm) continue;
+            for (let ci = 0; ci < 12; ci++) this.circleFaceArr[ti][ci] = tm[String(ci)];
+          }
+        }
         const tid = host.tex_load('hd_ui/circle_faces.png', 1, 1);
         if (tid > 0) {
           this.circleFacesTex = mkTex(tid, host.tex_w(tid) || meta.w || 512, host.tex_h(tid) || meta.h || 512);
@@ -3470,6 +3501,11 @@ class AssetBank {
           faces?: Record<string, [number, number, number, number]>;
         };
         this.circleExprs = meta.faces ?? {};
+        for (let ci = 0; ci < 12; ci++) {
+          for (let ei = 0; ei < 8; ei++) {
+            this.circleExprArr[ci * 8 + ei] = this.circleExprs[`${ci}-${ei}`];
+          }
+        }
         const tid = host.tex_load('hd_ui/circle_exprs.png', 1, 1);
         if (tid > 0) {
           this.circleExprsTex = mkTex(tid, host.tex_w(tid) || meta.w || 1024, host.tex_h(tid) || meta.h || 512);
@@ -3487,6 +3523,14 @@ class AssetBank {
           mips?: Record<string, Record<string, [number, number, number, number]>>;
         };
         this.roundSqFaceMips = meta.mips ?? null;
+        if (meta.mips) {
+          const tiers: ('sm' | 'lg')[] = ['sm', 'lg'];
+          for (let ti = 0; ti < 2; ti++) {
+            const tm = meta.mips[tiers[ti]];
+            if (!tm) continue;
+            for (let ci = 0; ci < 12; ci++) this.roundSqFaceArr[ti][ci] = tm[String(ci)];
+          }
+        }
         const tid = host.tex_load('hd_ui/roundsq_faces.png', 1, 1);
         if (tid > 0) {
           this.roundSqFacesTex = mkTex(tid, host.tex_w(tid) || meta.w || 512, host.tex_h(tid) || meta.h || 512);
@@ -3530,6 +3574,7 @@ class AssetBank {
   private pinnedPics = new Set<string>();
   private artOverrideFolder: string | null = null;
   private artOverrides: Map<string, { path: string; lw: number; lh: number; ax: number; ay: number }> | null = null;
+  private panelOverrideNum: Map<number, { path: string; lw: number; lh: number; ax: number; ay: number }> | null = null;
 
   /**
    * Loads period-authentic per-map place screen overrides (upstream prepareJiqingPlaces / places.json)
@@ -3542,6 +3587,7 @@ class AssetBank {
     }
     this.artOverrideFolder = folder;
     this.artOverrides = null;
+    this.panelOverrideNum = null;
     if (!folder) return;
     const base = `maps/remake/${folder}/places`;
     const raw = host.read_text(`${base}/places.json`);
@@ -3549,18 +3595,31 @@ class AssetBank {
     try {
       const parsed = JSON.parse(raw) as Record<string, [string, number, number, number, number]>;
       const map = new Map<string, { path: string; lw: number; lh: number; ax: number; ay: number }>();
+      const pNum = new Map<number, { path: string; lw: number; lh: number; ax: number; ay: number }>();
       for (const [k, arr] of Object.entries(parsed)) {
         if (!Array.isArray(arr) || arr.length < 5) continue;
-        map.set(k, {
+        const entry = {
           path: `${base}/${arr[0]}`,
           lw: Number(arr[1]) || 64,
           lh: Number(arr[2]) || 64,
           ax: Number(arr[3]) || 0,
           ay: Number(arr[4]) || 0,
-        });
+        };
+        map.set(k, entry);
+        if (k.startsWith('Panel/')) {
+          const sl = k.indexOf('/', 6);
+          if (sl > 6) {
+            const rn = Number(k.slice(6, sl));
+            const fn = Number(k.slice(sl + 1));
+            if (Number.isInteger(rn) && Number.isInteger(fn)) {
+              pNum.set((rn << 8) | (fn & 255), entry);
+            }
+          }
+        }
       }
       if (map.size > 0) {
         this.artOverrides = map;
+        this.panelOverrideNum = pNum.size > 0 ? pNum : null;
         host.log(`[bank] mounted ${map.size} period place overrides (${folder})`);
       }
     } catch (e) {
@@ -3948,10 +4007,46 @@ class AssetBank {
     try {
       const tid = host.tex_load('hd_ui/kb_neon_glow.png', 1, 0);
       if (tid > 0) {
-        this.kbNeonTex = mkTex(tid, host.tex_w(tid) || 1024, host.tex_h(tid) || 1024);
+        const tex = mkTex(tid, host.tex_w(tid) || 1024, host.tex_h(tid) || 1024);
+        this.kbNeonTex = tex;
+        this.kbNeonNumMap.clear();
+        this.kbScreenArr.length = 0;
+        if (this.kbNeonRects) {
+          for (const [k, rec] of Object.entries(this.kbNeonRects)) {
+            if (k.startsWith('screen_1763:')) {
+              const fi = Number(k.slice(12));
+              if (Number.isInteger(fi) && fi >= 0) {
+                this.kbScreenArr[fi] = [rec[0] * tex.invW, rec[1] * tex.invH, (rec[0] + rec[2]) * tex.invW, (rec[1] + rec[3]) * tex.invH];
+              }
+              continue;
+            }
+            const col = k.indexOf(':');
+            if (col <= 0) continue;
+            const res = Number(k.slice(0, col));
+            const fi = Number(k.slice(col + 1));
+            if (!Number.isInteger(res) || !Number.isInteger(fi)) continue;
+            if (!this.fetchFrame('map', res, fi)) continue;
+            const f = this._fr;
+            const ow = f[5], oh = f[6], ax = f[7], ay = f[8];
+            const padX = ow * rec[4];
+            const padY = oh * rec[5];
+            this.kbNeonNumMap.set((res << 8) | (fi & 255), {
+              u0: rec[0] * tex.invW,
+              v0: rec[1] * tex.invH,
+              u1: (rec[0] + rec[2]) * tex.invW,
+              v1: (rec[1] + rec[3]) * tex.invH,
+              offX: ax + padX,
+              offY: ay + padY,
+              ww: ow + padX * 2,
+              hh: oh + padY * 2,
+            });
+          }
+        }
         this.texToCleanup.set(tid, () => {
           this.kbNeonTex = null;
           this.kbNeonTried = false;
+          this.kbNeonNumMap.clear();
+          this.kbScreenArr.length = 0;
         });
         return true;
       }
@@ -3969,35 +4064,28 @@ class AssetBank {
     }
     this.kbNeonTex = null;
     this.kbNeonTried = false;
+    this.kbNeonNumMap.clear();
+    this.kbScreenArr.length = 0;
   }
 
-  /** Draws a pre-baked additive Kabukicho neon bloom mask aligned over (res, frameIdx) at (sx, sy, sc). */
+  /** Draws a pre-baked additive Kabukicho neon bloom mask aligned over (res, frameIdx) at (sx, sy, sc) (zero string alloc!). */
   drawKbNeon(res: number, frameIdx: number, sx: number, sy: number, sc: number, alpha01: number): boolean {
-    if (alpha01 <= 0.02 || !this.kbNeonTex || !this.kbNeonRects) return false;
-    const rec = this.kbNeonRects[`${res}:${frameIdx}`];
+    if (alpha01 <= 0.02 || !this.kbNeonTex) return false;
+    const rec = this.kbNeonNumMap.get((res << 8) | (frameIdx & 255));
     if (!rec) return false;
-    if (!this.fetchFrame('map', res, frameIdx)) return false;
-    const f = this._fr;
-    const ow = f[5], oh = f[6], ax = f[7], ay = f[8];
-    const tex = this.kbNeonTex;
-    const padX = ow * rec[4];
-    const padY = oh * rec[5];
-    const x = sx - (ax + padX) * sc;
-    const y = sy - (ay + padY) * sc;
-    const w = (ow + padX * 2) * sc;
-    const h = (oh + padY * 2) * sc;
-    const a = Math.max(0, Math.min(255, Math.round(alpha01 * 255)));
+    const a = alpha01 >= 1 ? 255 : (alpha01 * 255 + 0.5) | 0;
+    if (a <= 0) return false;
     draw.quad(
-      tex.id,
-      x,
-      y,
-      w,
-      h,
-      rec[0] * tex.invW,
-      rec[1] * tex.invH,
-      (rec[0] + rec[2]) * tex.invW,
-      (rec[1] + rec[3]) * tex.invH,
-      argb(a, 255, 255, 255),
+      this.kbNeonTex.id,
+      sx - rec.offX * sc,
+      sy - rec.offY * sc,
+      rec.ww * sc,
+      rec.hh * sc,
+      rec.u0,
+      rec.v0,
+      rec.u1,
+      rec.v1,
+      ((a & 255) << 24) | 0xffffff,
       true,
     );
     return true;
@@ -4005,22 +4093,21 @@ class AssetBank {
 
   /** Draws the giant video screen (map/1763) animated color overlay strictly inside its cyan billboard mask. */
   drawKbVideoScreen(frameIdx: number, sx: number, sy: number, sc: number, color: number, additive = false): boolean {
-    if (!this.kbNeonTex || !this.kbNeonRects) return false;
-    const rec = this.kbNeonRects[`screen_1763:${frameIdx}`];
+    if (!this.kbNeonTex) return false;
+    const rec = this.kbScreenArr[frameIdx | 0];
     if (!rec) return false;
     if (!this.fetchFrame('map', 1763, frameIdx)) return false;
     const f = this._fr;
-    const tex = this.kbNeonTex;
     draw.quad(
-      tex.id,
+      this.kbNeonTex.id,
       sx - f[7] * sc,
       sy - f[8] * sc,
       f[5] * sc,
       f[6] * sc,
-      rec[0] * tex.invW,
-      rec[1] * tex.invH,
-      (rec[0] + rec[2]) * tex.invW,
-      (rec[1] + rec[3]) * tex.invH,
+      rec[0],
+      rec[1],
+      rec[2],
+      rec[3],
       color,
       additive,
     );
@@ -4044,7 +4131,7 @@ class AssetBank {
     if (!this.fetchFrame(arch, res, frameIdx)) return true;
     const sid = this._fr[0];
     if (sid < 0) return true;
-    if (this.sheets.has(sid)) return true;
+    if (this.sheetArr[sid]) return true;
     this.wantedSheets.add(sid);
     return false;
   }
@@ -4209,11 +4296,18 @@ class AssetBank {
     return null;
   }
 
-  /** Returns the logical dimensions and anchor of an atlas sprite frame, or null if not indexed. */
+  private _frameSizeOut = { w: 0, h: 0, ax: 0, ay: 0 };
+
+  /** Returns the logical dimensions and anchor of an atlas sprite frame (reusable scratch object, zero GC!). */
   frameSize(arch: 'Data' | 'map' | 'Panel' | 'remake', res: number | string, frameIdx = 0): { w: number; h: number; ax: number; ay: number } | null {
     if (!this.fetchFrame(arch, res, frameIdx)) return null;
     const f = this._fr;
-    return { w: f[5], h: f[6], ax: f[7], ay: f[8] };
+    const o = this._frameSizeOut;
+    o.w = f[5];
+    o.h = f[6];
+    o.ax = f[7];
+    o.ay = f[8];
+    return o;
   }
 
   /**
@@ -4233,7 +4327,10 @@ class AssetBank {
     flip = false,
   ): boolean {
     if (this.artOverrides && arch === 'Panel') {
-      const ov = this.artOverrides.get(`Panel/${res}/${frameIdx | 0}`);
+      const ov =
+        typeof res === 'number' && this.panelOverrideNum
+          ? this.panelOverrideNum.get((res << 8) | (frameIdx & 255))
+          : this.artOverrides.get(`Panel/${res}/${frameIdx | 0}`);
       if (ov) {
         const tex = this.pic(ov.path, immediate);
         if (tex) {
@@ -4361,7 +4458,7 @@ class AssetBank {
     if (!this.fetchFrame(arch, res, frameIdx)) return false;
     const f = this._fr;
     const sid = f[0], px = f[1], py = f[2], pw = f[3], ph = f[4], ow = f[5], oh = f[6], ax = f[7], ay = f[8];
-    let sh = this.sheets.get(sid) ?? null;
+    let sh = this.sheetArr[sid] ?? null;
     if (!sh) {
       if (immediate) sh = this.loadSheetNow(sid);
       else this.wantedSheets.add(sid);
@@ -4414,17 +4511,17 @@ class AssetBank {
     if (!this.fetchFrame(arch, res, frameIdx)) return false;
     const f = this._fr;
     const sid = f[0], px = f[1], py = f[2], pw = f[3], ph = f[4], ow = f[5], oh = f[6];
-    let sh = this.sheets.get(sid) ?? null;
+    let sh = this.sheetArr[sid] ?? null;
     if (!sh) {
       this.wantedSheets.add(sid);
       return false;
     }
     const padX = pw * (fx1 - fx0) >= 2 ? 0.5 : 0;
     const padY = ph * (fy1 - fy0) >= 2 ? 0.5 : 0;
-    const u0 = (px + pw * fx0 + padX) / sh.w;
-    const v0 = (py + ph * fy0 + padY) / sh.h;
-    const u1 = (px + pw * fx1 - padX) / sh.w;
-    const v1 = (py + ph * fy1 - padY) / sh.h;
+    const u0 = (px + pw * fx0 + padX) * sh.invW;
+    const v0 = (py + ph * fy0 + padY) * sh.invH;
+    const u1 = (px + pw * fx1 - padX) * sh.invW;
+    const v1 = (py + ph * fy1 - padY) * sh.invH;
     const subW = Math.max(1, ow * (fx1 - fx0));
     const subH = Math.max(1, oh * (fy1 - fy0));
     const sc = Math.min(bw / subW, bh / subH);
@@ -4455,17 +4552,17 @@ class AssetBank {
     if (!this.fetchFrame(arch, res, frameIdx)) return false;
     const f = this._fr;
     const sid = f[0], px = f[1], py = f[2], pw = f[3], ph = f[4];
-    let sh = this.sheets.get(sid) ?? null;
+    let sh = this.sheetArr[sid] ?? null;
     if (!sh) {
       this.wantedSheets.add(sid);
       return false;
     }
     const padX = pw * (fx1 - fx0) >= 2 ? 0.5 : 0;
     const padY = ph * (fy1 - fy0) >= 2 ? 0.5 : 0;
-    const u0 = (px + pw * fx0 + padX) / sh.w;
-    const v0 = (py + ph * fy0 + padY) / sh.h;
-    const u1 = (px + pw * fx1 - padX) / sh.w;
-    const v1 = (py + ph * fy1 - padY) / sh.h;
+    const u0 = (px + pw * fx0 + padX) * sh.invW;
+    const v0 = (py + ph * fy0 + padY) * sh.invH;
+    const u1 = (px + pw * fx1 - padX) * sh.invW;
+    const v1 = (py + ph * fy1 - padY) * sh.invH;
     draw.quad(sh.id, dx, dy, dw, dh, u0, v0, u1, v1, color);
     return true;
   }
@@ -4487,7 +4584,10 @@ class AssetBank {
   ): boolean {
     // Period-authentic place override (changan / qingming / nanjing / jiqing places.json)
     if (this.artOverrides && arch === 'Panel') {
-      const ov = this.artOverrides.get(`Panel/${res}/${frameIdx | 0}`);
+      const ov =
+        typeof res === 'number' && this.panelOverrideNum
+          ? this.panelOverrideNum.get((res << 8) | (frameIdx & 255))
+          : this.artOverrides.get(`Panel/${res}/${frameIdx | 0}`);
       if (ov) {
         return this.drawPicInBox(ov.path, bx, by, bw, bh, fit, color, immediate);
       }
@@ -4504,7 +4604,7 @@ class AssetBank {
     if (!this.fetchFrame(arch, res, frameIdx)) return false;
     const f = this._fr;
     const sid = f[0], px = f[1], py = f[2], pw = f[3], ph = f[4], ow = f[5], oh = f[6];
-    let sh = this.sheets.get(sid) ?? null;
+    let sh = this.sheetArr[sid] ?? null;
     if (!sh) {
       if (immediate) sh = this.loadSheetNow(sid);
       else this.wantedSheets.add(sid);

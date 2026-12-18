@@ -32,7 +32,7 @@
  * 2 prior frames can be in-flight in GXM when rf3r_begin_frame() runs; a 4-slot
  * ring keeps 2 full frames of safety margin without per-frame sceGxmFinish(). */
 #define VTX_RING_SLOTS 4u
-#define VTX_RING_SLICE (384u * 1024u)
+#define VTX_RING_SLICE (512u * 1024u)
 /* 512 quads * 6 u16 indices = 6144 B, padded to 8 KiB (exact 4 KiB page multiple) inside the same GPU memblock. */
 #define QUAD_IDX_BYTES (8u * 1024u)
 #define VTX_RING_TOTAL (VTX_RING_SLOTS * VTX_RING_SLICE + QUAD_IDX_BYTES)
@@ -69,11 +69,14 @@ typedef struct {
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
 	vita2d_texture *ring[TEX_RING_MAX];
 	uint32_t ring_used[TEX_RING_MAX];
+	uint32_t ring_epoch[TEX_RING_MAX];
+	int ring_synced_h[TEX_RING_MAX];
 	void *ring_map_base[TEX_RING_MAX];
 	size_t ring_map_size[TEX_RING_MAX];
 	uint8_t ring_mapped[TEX_RING_MAX];
 	int ring_idx;
 	int ring_valid_h; /* Highest row written so far (avoids full-texture memcpy on partial updates) */
+	uint32_t ring_cur_epoch;
 #endif
 } tex_t;
 
@@ -82,6 +85,7 @@ static struct {
 	int view_identity;
 	int w, h;
 	int clip_on, stencil_dirty, clip_x0, clip_y0, clip_x1, clip_y1;
+	int stencil_has_box, stencil_x0, stencil_y0, stencil_x1, stencil_y1;
 	int blend_add;
 	tex_t tex[MAX_TEX];
 	int draws;
@@ -89,6 +93,10 @@ static struct {
 	int batching, batch_frame, pool_pending, vblank;
 	int batch_count, batch_id, batch_slot;
 	uint32_t batch_color;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	vita2d_texture_vertex *batch_ring_vtx;
+	vita2d_color_vertex *col_ring_vtx;
+#endif
 	quad_v4_t pending[BATCH_QUADS];
 	int col_count;
 	col_quad_t col_pending[BATCH_QUADS];
@@ -149,10 +157,13 @@ static void gxm_drain_deferred_frees(int force_all)
 {
 	if (!g_deferred_free_n) return;
 	uint32_t done = rf3p_resources()->completed;
+	/* Amortize sceGxmUnmapMemory/sceKernelFreeMemBlock syscalls to <= 6/frame during steady gameplay! */
+	int budget = (force_all || g_deferred_free_n > DEFERRED_FREE_MAX / 2) ? DEFERRED_FREE_MAX : 6;
 	int keep = 0;
 	for (int i = 0; i < g_deferred_free_n; i++) {
-		if (force_all || g_deferred_free[i].used_serial <= done) {
+		if (budget > 0 && (force_all || g_deferred_free[i].used_serial <= done)) {
 			if (g_deferred_free[i].t) vita2d_free_texture(g_deferred_free[i].t);
+			budget--;
 		} else {
 			g_deferred_free[keep++] = g_deferred_free[i];
 		}
@@ -278,16 +289,18 @@ void rf3r_init(int w, int h)
 	R.h = h;
 	R.batching = 0; /* Reference remains the release default until target validation. */
 	R.batch_count = R.col_count = R.pool_pending = 0;
-	R.clip_on = R.stencil_dirty = 0;
+	R.clip_on = R.stencil_dirty = R.stencil_has_box = 0;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	R.batch_ring_vtx = NULL;
+	R.col_ring_vtx = NULL;
+#endif
 	R.blend_add = 0;
 	R.vs = 1.0f;
 	R.vox = R.voy = 0.0f;
 	R.view_identity = 1;
-	// 1 MiB temp pool instead of vita2d's default 53344 B. Every draw_texture* call takes
-	// 80 B verts + 16 B tint from that pool, so the default caps a frame at ~555 draws and
-	// vita2d_pool_memalign then silently returns NULL -- menu/title frames measured 651 draws
-	// lost their tail. 1 MiB = ~5500 draws/frame, far above anything the game emits.
-	vita2d_init_advanced(1u << 20);
+	// 128 KiB fallback pool (primary drawing uses our dedicated 4 x 512 KiB vertex ring;
+	// saves 896 KiB RAM while still holding 1,300+ fallback draws if the ring is unavailable).
+	vita2d_init_advanced(128u << 10);
 	// vblank wait ON. It was 0 to keep headless runs fast, but that lets the swap land mid-scanout:
 	// on a slow renderer (Vita3K+OpenGL software GL runs this at ~6 fps) the user sees the top of one
 	// frame composited over the bottom of the next -- horizontal stripes plus black bands wherever the
@@ -506,6 +519,49 @@ static void copy_rgb565_rows_padded(uint8_t *dst_base, unsigned int stride,
 	}
 }
 
+#ifdef __vita__
+/* Direct USER_RW linear texture allocation without libvita2d's redundant full-surface memset
+ * or extra sceKernelGetMemBlockInfoByAddr syscall. Layout matches vita2d_free_texture() 100%. */
+static vita2d_texture *vita_alloc_linear_tex_fast(int w, int h, int bpp, SceGxmTextureFormat gfmt,
+                                                  void **out_datap, size_t *out_alloc, unsigned int *out_stride)
+{
+	if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return NULL;
+	unsigned int aligned_w = ((unsigned int)w + 7u) & ~7u;
+	unsigned int stride = aligned_w * (unsigned int)bpp;
+	size_t raw_size = (size_t)stride * (size_t)h;
+	size_t alloc_size = (raw_size + 4095u) & ~(size_t)4095u;
+	vita2d_texture *t = (vita2d_texture *)calloc(1, sizeof(vita2d_texture));
+	if (!t) return NULL;
+	SceUID uid = sceKernelAllocMemBlock("r4_lin_tex", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+	                                    (SceSize)alloc_size, NULL);
+	if (uid < 0) { free(t); return NULL; }
+	void *datap = NULL;
+	if (sceKernelGetMemBlockBase(uid, &datap) < 0 || !datap) {
+		sceKernelFreeMemBlock(uid);
+		free(t);
+		return NULL;
+	}
+	if (sceGxmMapMemory(datap, (SceSize)alloc_size, SCE_GXM_MEMORY_ATTRIB_RW) < 0) {
+		sceKernelFreeMemBlock(uid);
+		free(t);
+		return NULL;
+	}
+	t->data_UID = uid;
+	if (sceGxmTextureInitLinear(&t->gxm_tex, datap, gfmt, (unsigned)w, (unsigned)h, 0) < 0) {
+		sceGxmUnmapMemory(datap);
+		sceKernelFreeMemBlock(uid);
+		free(t);
+		return NULL;
+	}
+	sceGxmTextureSetUAddrMode(&t->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+	sceGxmTextureSetVAddrMode(&t->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+	*out_datap = datap;
+	*out_alloc = alloc_size;
+	*out_stride = stride;
+	return t;
+}
+#endif
+
 int rf3r_texture_create(const uint8_t *rgba, int w, int h, int linear)
 {
 	if (!rgba || w <= 0 || h <= 0) {
@@ -518,21 +574,32 @@ int rf3r_texture_create(const uint8_t *rgba, int w, int h, int linear)
 	for (int i = 1; i < MAX_TEX; i++) {
 		if (R.tex[i].used)
 			continue;
+#ifdef __vita__
+		void *datap = NULL;
+		size_t alloc_size = 0;
+		unsigned int stride = 0;
+		vita2d_texture *t = vita_alloc_linear_tex_fast(w, h, 4, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+		                                               &datap, &alloc_size, &stride);
+		if (!t) {
+			rf3p_texture_failed();
+			return 0;
+		}
+		copy_rgba_rows_padded((uint8_t *)datap, stride, rgba, w, h);
+#else
 		vita2d_texture *t = vita2d_create_empty_texture_format(
 		    (unsigned)w, (unsigned)h, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
 		if (!t) {
 			rf3p_texture_failed();
 			return 0;
 		}
-#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
-		/* M87: Installed libvita2d.a allocates vita2d_texture with malloc(100) without
-		 * zeroing gxm_rtgt (+24) or depth_UID (+96), while vita2d_free_texture() passes
-		 * non-zero values to sceGxmDestroyRenderTarget() / gpu_free(). Always clear both. */
+#if defined(RF3_VITA2D_GXM_WRAP_TEST)
 		t->gxm_rtgt = NULL;
 		t->depth_UID = 0;
 #endif
-		copy_rgba_rows_padded((uint8_t *)vita2d_texture_get_datap(t),
-		                      vita2d_texture_get_stride(t), rgba, w, h);
+		unsigned int stride = vita2d_texture_get_stride(t);
+		void *datap = vita2d_texture_get_datap(t);
+		copy_rgba_rows_padded((uint8_t *)datap, stride, rgba, w, h);
+#endif
 		vita2d_texture_set_filters(t, linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT,
 		                           linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
 		R.tex[i].used = 1;
@@ -548,10 +615,21 @@ int rf3r_texture_create(const uint8_t *rgba, int w, int h, int linear)
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
 		R.tex[i].ring[0] = t;
 		R.tex[i].ring_used[0] = 0;
+		R.tex[i].ring_cur_epoch = 1u;
+		R.tex[i].ring_epoch[0] = 1u;
+		R.tex[i].ring_synced_h[0] = h;
+#ifdef __vita__
+		R.tex[i].ring_map_base[0] = datap;
+		R.tex[i].ring_map_size[0] = alloc_size;
+		R.tex[i].ring_mapped[0] = 1;
+#else
 		tex_record_mapping(&R.tex[i], 0, t);
+#endif
 		for (int k = 1; k < TEX_RING_MAX; k++) {
 			R.tex[i].ring[k] = NULL;
 			R.tex[i].ring_used[k] = 0;
+			R.tex[i].ring_epoch[k] = 0;
+			R.tex[i].ring_synced_h[k] = 0;
 			R.tex[i].ring_map_base[k] = NULL;
 			R.tex[i].ring_map_size[k] = 0;
 			R.tex[i].ring_mapped[k] = 0;
@@ -563,7 +641,7 @@ int rf3r_texture_create(const uint8_t *rgba, int w, int h, int linear)
 		R.tex[i].gen = next_tex_gen(i);
 		rf3_log("tex %d: %dx%d (%ld KiB, total %ld KiB)", i, w, h, (long)w * h * 4 / 1024, R.bytes / 1024);
 		int id = (R.tex[i].gen << TEX_SLOT_BITS) | i;
-		rf3p_texture_created(id, w, h, (size_t)vita2d_texture_get_stride(t) * h, vita2d_texture_get_datap(t));
+		rf3p_texture_created(id, w, h, (size_t)stride * (size_t)h, datap);
 		return id;
 	}
 	rf3p_texture_failed();
@@ -579,18 +657,32 @@ int rf3r_texture_create_rgb565(const uint16_t *rgb565, int w, int h, int linear)
 	for (int i = 1; i < MAX_TEX; i++) {
 		if (R.tex[i].used)
 			continue;
+#ifdef __vita__
+		void *datap = NULL;
+		size_t alloc_size = 0;
+		unsigned int stride = 0;
+		vita2d_texture *t = vita_alloc_linear_tex_fast(w, h, 2, SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB,
+		                                               &datap, &alloc_size, &stride);
+		if (!t) {
+			rf3p_texture_failed();
+			return 0;
+		}
+		copy_rgb565_rows_padded((uint8_t *)datap, stride, rgb565, w, h);
+#else
 		vita2d_texture *t = vita2d_create_empty_texture_format(
 		    (unsigned)w, (unsigned)h, SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB);
 		if (!t) {
 			rf3p_texture_failed();
 			return 0;
 		}
-#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+#if defined(RF3_VITA2D_GXM_WRAP_TEST)
 		t->gxm_rtgt = NULL;
 		t->depth_UID = 0;
 #endif
-		copy_rgb565_rows_padded((uint8_t *)vita2d_texture_get_datap(t),
-		                        vita2d_texture_get_stride(t), rgb565, w, h);
+		unsigned int stride = vita2d_texture_get_stride(t);
+		void *datap = vita2d_texture_get_datap(t);
+		copy_rgb565_rows_padded((uint8_t *)datap, stride, rgb565, w, h);
+#endif
 		vita2d_texture_set_filters(t, linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT,
 		                           linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
 		R.tex[i].used = 1;
@@ -606,10 +698,21 @@ int rf3r_texture_create_rgb565(const uint16_t *rgb565, int w, int h, int linear)
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
 		R.tex[i].ring[0] = t;
 		R.tex[i].ring_used[0] = 0;
+		R.tex[i].ring_cur_epoch = 1u;
+		R.tex[i].ring_epoch[0] = 1u;
+		R.tex[i].ring_synced_h[0] = h;
+#ifdef __vita__
+		R.tex[i].ring_map_base[0] = datap;
+		R.tex[i].ring_map_size[0] = alloc_size;
+		R.tex[i].ring_mapped[0] = 1;
+#else
 		tex_record_mapping(&R.tex[i], 0, t);
+#endif
 		for (int k = 1; k < TEX_RING_MAX; k++) {
 			R.tex[i].ring[k] = NULL;
 			R.tex[i].ring_used[k] = 0;
+			R.tex[i].ring_epoch[k] = 0;
+			R.tex[i].ring_synced_h[k] = 0;
 			R.tex[i].ring_map_base[k] = NULL;
 			R.tex[i].ring_map_size[k] = 0;
 			R.tex[i].ring_mapped[k] = 0;
@@ -621,7 +724,7 @@ int rf3r_texture_create_rgb565(const uint16_t *rgb565, int w, int h, int linear)
 		R.tex[i].gen = next_tex_gen(i);
 		rf3_log("tex %d: %dx%d rgb565 (%ld KiB, total %ld KiB)", i, w, h, (long)w * h * 2 / 1024, R.bytes / 1024);
 		int id = (R.tex[i].gen << TEX_SLOT_BITS) | i;
-		rf3p_texture_created(id, w, h, (size_t)vita2d_texture_get_stride(t) * h, vita2d_texture_get_datap(t));
+		rf3p_texture_created(id, w, h, (size_t)stride * (size_t)h, datap);
 		return id;
 	}
 	rf3p_texture_failed();
@@ -696,7 +799,9 @@ int rf3r_texture_create_bc(const uint8_t *swizzled, int w, int h, int pw, int ph
 		R.tex[i].t = t;
 		R.tex[i].ring[0] = t;
 		R.tex[i].ring_used[0] = 0;
-		tex_record_mapping(&R.tex[i], 0, t);
+		R.tex[i].ring_map_base[0] = datap;
+		R.tex[i].ring_map_size[0] = alloc_size;
+		R.tex[i].ring_mapped[0] = 1;
 		for (int k = 1; k < TEX_RING_MAX; k++) {
 			R.tex[i].ring[k] = NULL;
 			R.tex[i].ring_used[k] = 0;
@@ -706,6 +811,13 @@ int rf3r_texture_create_bc(const uint8_t *swizzled, int w, int h, int pw, int ph
 		}
 		R.tex[i].ring_idx = 0;
 		R.tex[i].ring_valid_h = ph;
+		R.tex[i].ring_cur_epoch = 1;
+		R.tex[i].ring_epoch[0] = 1;
+		R.tex[i].ring_synced_h[0] = ph;
+		for (int k = 1; k < TEX_RING_MAX; k++) {
+			R.tex[i].ring_epoch[k] = 0;
+			R.tex[i].ring_synced_h[k] = 0;
+		}
 		R.bytes += (long)raw_size;
 		R.tex[i].gen = next_tex_gen(i);
 		int id = (R.tex[i].gen << TEX_SLOT_BITS) | i;
@@ -720,11 +832,146 @@ int rf3r_texture_create_bc(const uint8_t *swizzled, int w, int h, int pw, int ph
 #endif
 }
 
+int rf3r_texture_adopt_memblock(int32_t uid, void *datap, size_t alloc_size,
+                                int w, int h, int pw, int ph, int img_fmt, int linear)
+{
+#ifdef __vita__
+	if (uid < 0 || !datap || alloc_size < 4096u || w <= 0 || h <= 0) {
+		rf3p_texture_failed();
+		return 0;
+	}
+	int is_bc = (img_fmt == 2 || img_fmt == 3);
+	if (is_bc) {
+		if (pw < 4 || ph < 4 || pw > 4096 || ph > 4096 || (pw & (pw - 1)) != 0 || (ph & (ph - 1)) != 0) {
+			rf3p_texture_failed();
+			return 0;
+		}
+	} else if (w > 4096 || h > 4096) {
+		rf3p_texture_failed();
+		return 0;
+	}
+	for (int i = 1; i < MAX_TEX; i++) {
+		if (R.tex[i].used)
+			continue;
+		vita2d_texture *t = (vita2d_texture *)calloc(1, sizeof(vita2d_texture));
+		if (!t) {
+			rf3p_texture_failed();
+			return 0;
+		}
+		if (sceGxmMapMemory(datap, (SceSize)alloc_size, SCE_GXM_MEMORY_ATTRIB_READ) < 0) {
+			free(t);
+			rf3p_texture_failed();
+			return 0;
+		}
+		t->data_UID = (SceUID)uid;
+		int err = 0;
+		size_t gpu_bytes = 0;
+		int bpp = 4;
+		if (is_bc) {
+			int is_bc3 = (img_fmt == 2);
+			SceGxmTextureFormat gfmt = is_bc3
+				? SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR
+				: SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR;
+			err = sceGxmTextureInitSwizzled(&t->gxm_tex, datap, gfmt, (unsigned)pw, (unsigned)ph, 1);
+			gpu_bytes = ((size_t)pw >> 2) * ((size_t)ph >> 2) * (is_bc3 ? 16u : 8u);
+			bpp = is_bc3 ? 1 : 0;
+		} else {
+			int is_565 = (img_fmt == 1);
+			SceGxmTextureFormat gfmt = is_565
+				? SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB
+				: SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+			err = sceGxmTextureInitLinear(&t->gxm_tex, datap, gfmt, (unsigned)w, (unsigned)h, 0);
+			bpp = is_565 ? 2 : 4;
+			gpu_bytes = (size_t)w * (size_t)h * (size_t)bpp;
+		}
+		if (err < 0) {
+			sceGxmUnmapMemory(datap);
+			free(t);
+			rf3p_texture_failed();
+			return 0;
+		}
+		sceGxmTextureSetUAddrMode(&t->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+		sceGxmTextureSetVAddrMode(&t->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+		vita2d_texture_set_filters(t, linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT,
+		                           linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+		R.tex[i].used = 1;
+		R.tex[i].w = w;
+		R.tex[i].h = h;
+		R.tex[i].bpp = bpp;
+		R.tex[i].linear = linear;
+		if (is_bc) {
+			R.tex[i].uv_scaled = (pw != w || ph != h) ? 1 : 0;
+			R.tex[i].u_scale = (float)w / (float)pw;
+			R.tex[i].v_scale = (float)h / (float)ph;
+		} else {
+			R.tex[i].uv_scaled = 0;
+			R.tex[i].u_scale = 1.0f;
+			R.tex[i].v_scale = 1.0f;
+		}
+		R.tex[i].gpu_bytes = gpu_bytes;
+		R.tex[i].t = t;
+		R.tex[i].ring[0] = t;
+		R.tex[i].ring_used[0] = 0;
+		R.tex[i].ring_cur_epoch = 1u;
+		R.tex[i].ring_epoch[0] = 1u;
+		R.tex[i].ring_synced_h[0] = is_bc ? ph : h;
+		R.tex[i].ring_map_base[0] = datap;
+		R.tex[i].ring_map_size[0] = alloc_size;
+		R.tex[i].ring_mapped[0] = 1;
+		for (int k = 1; k < TEX_RING_MAX; k++) {
+			R.tex[i].ring[k] = NULL;
+			R.tex[i].ring_used[k] = 0;
+			R.tex[i].ring_epoch[k] = 0;
+			R.tex[i].ring_synced_h[k] = 0;
+			R.tex[i].ring_map_base[k] = NULL;
+			R.tex[i].ring_map_size[k] = 0;
+			R.tex[i].ring_mapped[k] = 0;
+		}
+		R.tex[i].ring_idx = 0;
+		R.tex[i].ring_valid_h = is_bc ? ph : h;
+		R.bytes += (long)gpu_bytes;
+		R.tex[i].gen = next_tex_gen(i);
+		int id = (R.tex[i].gen << TEX_SLOT_BITS) | i;
+		rf3p_texture_created(id, w, h, gpu_bytes, datap);
+		return id;
+	}
+	rf3p_texture_failed();
+	return 0;
+#else
+	(void)uid; (void)datap; (void)alloc_size; (void)w; (void)h;
+	(void)pw; (void)ph; (void)img_fmt; (void)linear;
+	return 0;
+#endif
+}
+
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
-/* M89: Acquire an idle backing texture for update without blocking on sceGxmFinish().
+/* M89 + P0.1: Acquire an idle backing texture for update without blocking on sceGxmFinish().
+ * Invariant: for every slot k with ring_epoch[k] == ring_cur_epoch, rows [0 .. ring_synced_h[k])
+ * in ring[k] are bit-identical to ring[cur]. On region write [region_y .. region_end_y), we only
+ * copy the delta bands outside [region_y .. region_end_y) that pick does not yet have, and callers
+ * clamp other slots' ring_synced_h[k] <= region_y so horizontal shelf appends never leave stale rows.
  * Returns 0 = refused/failed, 1 = active backing is idle (update in-place, sync path),
  * 2 = switched to a different idle/new ring backing (caller writes pixels + async profile). */
-static int tex_ring_acquire_for_update(tex_t *tx, int id, int full_overwrite, int copy_limit_h)
+static void tex_copy_rows_between(vita2d_texture *dst_tex, vita2d_texture *src_tex, int w, int y0, int y1)
+{
+	int rows = y1 - y0;
+	if (rows <= 0) return;
+	const uint8_t *old_base = (const uint8_t *)vita2d_texture_get_datap(src_tex);
+	uint8_t *new_base = (uint8_t *)vita2d_texture_get_datap(dst_tex);
+	unsigned int old_stride = vita2d_texture_get_stride(src_tex);
+	unsigned int new_stride = vita2d_texture_get_stride(dst_tex);
+	if (old_stride == new_stride) {
+		memcpy(new_base + (size_t)y0 * new_stride,
+		       old_base + (size_t)y0 * old_stride,
+		       (size_t)old_stride * (size_t)rows);
+	} else {
+		size_t row_b = (size_t)w * 4u;
+		for (int ry = y0; ry < y1; ry++)
+			memcpy(new_base + (size_t)ry * new_stride, old_base + (size_t)ry * old_stride, row_b);
+	}
+}
+
+static int tex_ring_acquire_for_update(tex_t *tx, int id, int full_overwrite, int region_y, int region_end_y)
 {
 	gxm_poll_completed();
 	uint32_t done = rf3p_resources()->completed;
@@ -747,17 +994,14 @@ static int tex_ring_acquire_for_update(tex_t *tx, int id, int full_overwrite, in
 				if (!nt) break;
 				nt->gxm_rtgt = NULL;
 				nt->depth_UID = 0;
-				/* Zero newly allocated ring slot once so untouched tail rows never contain garbage. */
-				{
-					uint8_t *nb = (uint8_t *)vita2d_texture_get_datap(nt);
-					unsigned int ns = vita2d_texture_get_stride(nt);
-					if (nb && ns) memset(nb, 0, (size_t)ns * (size_t)tx->h);
-				}
+				/* vita2d_create_empty_texture_format already zeroes datap on Vita (no duplicate 4 MiB memset!). */
 				vita2d_texture_set_filters(nt,
 				    tx->linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT,
 				    tx->linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
 				tx->ring[k] = nt;
 				tx->ring_used[k] = 0;
+				tx->ring_epoch[k] = 0;
+				tx->ring_synced_h[k] = 0;
 				tex_record_mapping(tx, k, nt);
 				pick = k;
 				break;
@@ -766,18 +1010,15 @@ static int tex_ring_acquire_for_update(tex_t *tx, int id, int full_overwrite, in
 	}
 	if (pick >= 0) {
 		if (!full_overwrite && pick != cur) {
-			/* Copy only populated rows from the GPU-read-only previous backing (read-read safe). */
-			int copy_h = copy_limit_h > 0 && copy_limit_h < tx->h ? copy_limit_h : tx->h;
-			const uint8_t *old_base = (const uint8_t *)vita2d_texture_get_datap(tx->ring[cur]);
-			uint8_t *new_base = (uint8_t *)vita2d_texture_get_datap(tx->ring[pick]);
-			unsigned int old_stride = vita2d_texture_get_stride(tx->ring[cur]);
-			unsigned int new_stride = vita2d_texture_get_stride(tx->ring[pick]);
-			if (old_stride == new_stride) {
-				memcpy(new_base, old_base, (size_t)old_stride * (size_t)copy_h);
-			} else {
-				size_t row_b = (size_t)tx->w * 4u;
-				for (int ry = 0; ry < copy_h; ry++)
-					memcpy(new_base + (size_t)ry * new_stride, old_base + (size_t)ry * old_stride, row_b);
+			int prev_valid = tx->ring_valid_h;
+			if (prev_valid > tx->h) prev_valid = tx->h;
+			int valid_prefix = (tx->ring_epoch[pick] == tx->ring_cur_epoch) ? tx->ring_synced_h[pick] : 0;
+			int top_end = region_y < prev_valid ? region_y : prev_valid;
+			if (valid_prefix < top_end) {
+				tex_copy_rows_between(tx->ring[pick], tx->ring[cur], tx->w, valid_prefix, top_end);
+			}
+			if (region_end_y < prev_valid) {
+				tex_copy_rows_between(tx->ring[pick], tx->ring[cur], tx->w, region_end_y, prev_valid);
 			}
 		}
 		tx->ring_idx = pick;
@@ -789,15 +1030,46 @@ static int tex_ring_acquire_for_update(tex_t *tx, int id, int full_overwrite, in
 }
 #endif
 
+void rf3r_texture_set_valid_height(int tex, int valid_h)
+{
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	tex = tex_slot(tex);
+	if (!tex || !R.tex[tex].used) return;
+	if (valid_h < 0) valid_h = 0;
+	if (valid_h > R.tex[tex].h) valid_h = R.tex[tex].h;
+	if (valid_h == 0) {
+		/* Epoch reset: invalidate all ring slots' cached synced rows without zeroing 4 MiB! */
+		R.tex[tex].ring_cur_epoch++;
+		if (R.tex[tex].ring_cur_epoch == 0u) R.tex[tex].ring_cur_epoch = 1u;
+		for (int k = 0; k < TEX_RING_MAX; k++) {
+			R.tex[tex].ring_epoch[k] = 0;
+			R.tex[tex].ring_synced_h[k] = 0;
+		}
+		R.tex[tex].ring_valid_h = 0;
+	} else {
+		R.tex[tex].ring_valid_h = valid_h;
+		int cur = R.tex[tex].ring_idx;
+		R.tex[tex].ring_epoch[cur] = R.tex[tex].ring_cur_epoch;
+		R.tex[tex].ring_synced_h[cur] = valid_h;
+	}
+#else
+	(void)tex; (void)valid_h;
+#endif
+}
+
 void rf3r_texture_update(int tex, const uint8_t *rgba)
 {
 	int id = tex;
 	tex = tex_slot(tex);
 	if (!tex || !R.tex[tex].t || !rgba) { rf3p_texture_invalid(); return; }
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
-	int acq = tex_ring_acquire_for_update(&R.tex[tex], id, 1, R.tex[tex].h);
+	int acq = tex_ring_acquire_for_update(&R.tex[tex], id, 1, 0, R.tex[tex].h);
 	if (!acq) return;
+	R.tex[tex].ring_cur_epoch++;
+	if (R.tex[tex].ring_cur_epoch == 0u) R.tex[tex].ring_cur_epoch = 1u;
 	R.tex[tex].ring_valid_h = R.tex[tex].h;
+	R.tex[tex].ring_epoch[R.tex[tex].ring_idx] = R.tex[tex].ring_cur_epoch;
+	R.tex[tex].ring_synced_h[R.tex[tex].ring_idx] = R.tex[tex].h;
 	if (acq == 2) rf3p_texture_updated_async(id);
 	else rf3p_texture_updated(id);
 #else
@@ -821,11 +1093,21 @@ void rf3r_texture_update_region(int tex, const uint8_t *rgba, int y, int h)
 	}
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
 	int end_y = y + h;
-	int copy_h = R.tex[tex].ring_valid_h > end_y ? R.tex[tex].ring_valid_h : end_y;
-	int acq = tex_ring_acquire_for_update(&R.tex[tex], id, 0, copy_h);
+	int full_ov = (y == 0 && (h >= R.tex[tex].h || R.tex[tex].ring_valid_h == 0));
+	int acq = tex_ring_acquire_for_update(&R.tex[tex], id, full_ov, y, end_y);
 	if (!acq) return;
-	if (y == 0 && h == R.tex[tex].h) R.tex[tex].ring_valid_h = R.tex[tex].h;
-	else if (end_y > R.tex[tex].ring_valid_h) R.tex[tex].ring_valid_h = end_y;
+	if (full_ov) {
+		R.tex[tex].ring_valid_h = end_y;
+	} else if (end_y > R.tex[tex].ring_valid_h) {
+		R.tex[tex].ring_valid_h = end_y;
+	}
+	int cur = R.tex[tex].ring_idx;
+	for (int k = 0; k < TEX_RING_MAX; k++) {
+		if (k != cur && R.tex[tex].ring_epoch[k] == R.tex[tex].ring_cur_epoch && R.tex[tex].ring_synced_h[k] > y)
+			R.tex[tex].ring_synced_h[k] = y;
+	}
+	R.tex[tex].ring_epoch[cur] = R.tex[tex].ring_cur_epoch;
+	R.tex[tex].ring_synced_h[cur] = R.tex[tex].ring_valid_h;
 	if (acq == 2) rf3p_texture_updated_async(id);
 	else rf3p_texture_updated(id);
 #else
@@ -1446,6 +1728,10 @@ static void flush_tex_batch(void)
 	int count = R.batch_count;
 	if (!count) return;
 	R.batch_count = 0;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	vita2d_texture_vertex *direct_vtx = R.batch_ring_vtx;
+	R.batch_ring_vtx = NULL;
+#endif
 	int id = R.batch_id;
 	int slot = R.batch_slot;
 	if (slot <= 0 || slot >= MAX_TEX || !R.tex[slot].used || !R.tex[slot].t) {
@@ -1454,7 +1740,21 @@ static void flush_tex_batch(void)
 	}
 	const tex_t *t = &R.tex[slot]; /* Pending use prevents update/free of this generation. */
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
-	/* Fast 4-vertex indexed quad path: 33% less vertex ring bandwidth & 33% fewer SGX543 vertex transforms! */
+	/* Fast direct-to-ring path: vertices were written directly into GPU ring memory (0 staging copy!). */
+	if (direct_vtx) {
+		rf3p_texture_used(id);
+		R.tex[slot].ring_used[R.tex[slot].ring_idx] = rf3p_resources()->serial;
+		int gerr = draw_array_textured_indexed_checked(t->t, direct_vtx, g_vtx_ring.quad_idx,
+		                                               (unsigned int)count * 6u, R.batch_color);
+		if (gerr < 0) {
+			gxm_failure("batch draw", gerr);
+			return;
+		}
+		R.batch_calls++;
+		R.batch_quads += count;
+		return;
+	}
+	/* Fallback 4-vertex indexed quad path if staging buffer was used */
 	if (g_vtx_ring.mapped && g_vtx_ring.quad_idx) {
 		unsigned int bytes4 = (unsigned int)count * 4u * sizeof(vita2d_texture_vertex);
 		vita2d_texture_vertex *vertices = (vita2d_texture_vertex *)vtx_ring_alloc(bytes4, 16u);
@@ -1559,8 +1859,22 @@ static void flush_color_batch(void)
 	int count = R.col_count;
 	if (!count) return;
 	R.col_count = 0;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	vita2d_color_vertex *direct_vtx = R.col_ring_vtx;
+	R.col_ring_vtx = NULL;
+#endif
 	if (!R.in_frame) return;
 #if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	if (direct_vtx) {
+		int gerr = (count == 1)
+			? draw_color_array_checked(direct_vtx, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, 4u)
+			: draw_color_array_indexed_checked(direct_vtx, SCE_GXM_PRIMITIVE_TRIANGLES,
+			                                   g_vtx_ring.quad_idx, (unsigned int)count * 6u);
+		if (gerr < 0) { gxm_failure("color batch", gerr); return; }
+		R.col_batch_calls++;
+		R.batch_quads += count;
+		return;
+	}
 	if (count == 1) {
 		const col_quad_t *q = &R.col_pending[0];
 		int from_pool = 0;
@@ -1663,6 +1977,35 @@ static void push_color_quad(float x0, float y0, float x1, float y1,
 	if (!R.in_frame) return;
 	if (R.col_count == BATCH_QUADS) flush_color_batch();
 	if (!R.in_frame) return;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	if (g_vtx_ring.mapped && g_vtx_ring.quad_idx) {
+		if (R.col_count == 0) {
+			vita2d_color_vertex *v = (vita2d_color_vertex *)vtx_ring_alloc(4u * sizeof(vita2d_color_vertex), 16u);
+			if (v) {
+				R.col_ring_vtx = v;
+				R.col_count = 1;
+				v[0].x = x0; v[0].y = y0; v[0].z = 0.5f; v[0].color = c0;
+				v[1].x = x1; v[1].y = y1; v[1].z = 0.5f; v[1].color = c1;
+				v[2].x = x2; v[2].y = y2; v[2].z = 0.5f; v[2].color = c2;
+				v[3].x = x3; v[3].y = y3; v[3].z = 0.5f; v[3].color = c3;
+				return;
+			}
+			R.col_ring_vtx = NULL;
+		} else if (R.col_ring_vtx) {
+			vita2d_color_vertex *v = (vita2d_color_vertex *)vtx_ring_alloc(4u * sizeof(vita2d_color_vertex), 1u);
+			if (v == R.col_ring_vtx + R.col_count * 4) {
+				R.col_count++;
+				v[0].x = x0; v[0].y = y0; v[0].z = 0.5f; v[0].color = c0;
+				v[1].x = x1; v[1].y = y1; v[1].z = 0.5f; v[1].color = c1;
+				v[2].x = x2; v[2].y = y2; v[2].z = 0.5f; v[2].color = c2;
+				v[3].x = x3; v[3].y = y3; v[3].z = 0.5f; v[3].color = c3;
+				return;
+			}
+			flush_color_batch();
+			if (!R.in_frame) return;
+		}
+	}
+#endif
 	col_quad_t *q = &R.col_pending[R.col_count++];
 	q->x0 = x0; q->y0 = y0; q->x1 = x1; q->y1 = y1;
 	q->x2 = x2; q->y2 = y2; q->x3 = x3; q->y3 = y3;
@@ -1678,6 +2021,38 @@ static void push_tex_quad(int id, int slot, uint32_t tint,
 	if (R.batch_count && (R.batch_id != id || R.batch_color != tint || R.batch_count == BATCH_QUADS))
 		flush_tex_batch();
 	if (!R.in_frame) return;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	if (g_vtx_ring.mapped && g_vtx_ring.quad_idx) {
+		if (R.batch_count == 0) {
+			vita2d_texture_vertex *v = (vita2d_texture_vertex *)vtx_ring_alloc(4u * sizeof(vita2d_texture_vertex), 16u);
+			if (v) {
+				R.batch_id = id;
+				R.batch_slot = slot;
+				R.batch_color = tint;
+				R.batch_ring_vtx = v;
+				R.batch_count = 1;
+				v[0].x = x0; v[0].y = y0; v[0].z = 0.5f; v[0].u = u0; v[0].v = v0;
+				v[1].x = x1; v[1].y = y1; v[1].z = 0.5f; v[1].u = u1; v[1].v = v0;
+				v[2].x = x2; v[2].y = y2; v[2].z = 0.5f; v[2].u = u0; v[2].v = v1;
+				v[3].x = x3; v[3].y = y3; v[3].z = 0.5f; v[3].u = u1; v[3].v = v1;
+				return;
+			}
+			R.batch_ring_vtx = NULL;
+		} else if (R.batch_ring_vtx) {
+			vita2d_texture_vertex *v = (vita2d_texture_vertex *)vtx_ring_alloc(4u * sizeof(vita2d_texture_vertex), 1u);
+			if (v == R.batch_ring_vtx + R.batch_count * 4) {
+				R.batch_count++;
+				v[0].x = x0; v[0].y = y0; v[0].z = 0.5f; v[0].u = u0; v[0].v = v0;
+				v[1].x = x1; v[1].y = y1; v[1].z = 0.5f; v[1].u = u1; v[1].v = v0;
+				v[2].x = x2; v[2].y = y2; v[2].z = 0.5f; v[2].u = u0; v[2].v = v1;
+				v[3].x = x3; v[3].y = y3; v[3].z = 0.5f; v[3].u = u1; v[3].v = v1;
+				return;
+			}
+			flush_tex_batch();
+			if (!R.in_frame) return;
+		}
+	}
+#endif
 	if (R.batch_count == 0) {
 		R.batch_id = id;
 		R.batch_slot = slot;
@@ -1741,7 +2116,7 @@ int rf3r_restart_renderer(void)
 	if (ctx) vita2d_fini();
 	/* libvita2d's vita2d_init_advanced() ignores internal errors and returns 1, so check
 	 * vita2d_get_context() != NULL as well as the return code. */
-	if (vita2d_init_advanced(1u << 20) < 0 || !vita2d_get_context()) {
+	if (vita2d_init_advanced(128u << 10) < 0 || !vita2d_get_context()) {
 		g_gxm_restart_failures++;
 		g_gxm_scene_open = 0;
 		R.in_frame = 0;
@@ -1793,8 +2168,11 @@ int rf3r_restart_renderer(void)
 	R.in_frame = 0;
 	R.clip_on = 0;
 	R.stencil_dirty = 0;
+	R.stencil_has_box = 0;
 	R.batch_count = 0;
 	R.col_count = 0;
+	R.batch_ring_vtx = NULL;
+	R.col_ring_vtx = NULL;
 	R.batch_frame = 0;
 	R.pool_pending = 1; /* the rebuilt pool must be completed before reuse */
 	rf3p_render_completed(); /* old submissions died with the destroyed context */
@@ -1847,6 +2225,11 @@ void rf3r_begin_frame(uint32_t clear)
 {
 	if (R.in_frame) rf3r_abort_frame();
 	R.draws = R.batch_count = R.col_count = 0;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	R.batch_ring_vtx = NULL;
+	R.col_ring_vtx = NULL;
+#endif
+	R.stencil_has_box = 0;
 	R.batch_calls = R.col_batch_calls = R.batch_quads = R.batch_fallbacks = R.batch_alloc_failures = 0;
 	R.batch_pool_restarts = R.batch_pool_waits = 0;
 	R.batch_frame = R.batching;
@@ -1972,6 +2355,10 @@ void rf3r_abort_frame(void)
 	if (!R.in_frame) return;
 	R.batch_count = 0; /* Unsubmitted CPU work is discarded, never drawn/presented. */
 	R.col_count = 0;
+#if defined(__vita__) || defined(RF3_VITA2D_GXM_WRAP_TEST)
+	R.batch_ring_vtx = NULL;
+	R.col_ring_vtx = NULL;
+#endif
 	vita2d_end_drawing();
 	rf3p_render_submitted();
 	R.in_frame = 0;
@@ -2053,20 +2440,31 @@ void rf3r_set_clip(int enabled, float x, float y, float w, float h)
  SceGxmContext *ctx=vita2d_get_context();
  if (!ctx || !g_gxm_scene_open) return;
  R.stencil_dirty=1;
- /* Clear stencil to zero, then write one inside the viewport. NEVER stencil
-  * test makes both checked rectangles color-invisible; back faces use the same
-  * test so flipped/rotated world quads cannot escape into the HUD. */
+ /* Clear ONLY prior clip bbox on subsequent clips in the same frame (5-20x less SGX543 stencil fillrate!),
+  * then write 1 inside the new viewport. NEVER stencil test keeps both rectangles color-invisible. */
  for (int pass=0; pass<2; pass++) {
+  float rx, ry, rw, rh;
+  if (pass == 0) {
+   if (R.stencil_has_box) {
+    rx = (float)R.stencil_x0; ry = (float)R.stencil_y0;
+    rw = (float)(R.stencil_x1 - R.stencil_x0); rh = (float)(R.stencil_y1 - R.stencil_y0);
+    if (rw <= 0.0f || rh <= 0.0f) continue;
+   } else {
+    rx = 0.0f; ry = 0.0f; rw = (float)R.w; rh = (float)R.h;
+   }
+  } else {
+   rx = (float)x0; ry = (float)y0; rw = (float)(x1 - x0); rh = (float)(y1 - y0);
+   if (rw <= 0.0f || rh <= 0.0f) continue;
+  }
   if (!helper_pool_space()) return;
   SceGxmStencilOp op=pass ? SCE_GXM_STENCIL_OP_REPLACE : SCE_GXM_STENCIL_OP_ZERO;
   sceGxmSetFrontStencilRef(ctx,1); sceGxmSetBackStencilRef(ctx,1);
   sceGxmSetFrontStencilFunc(ctx,SCE_GXM_STENCIL_FUNC_NEVER,op,op,op,255,255);
   sceGxmSetBackStencilFunc(ctx,SCE_GXM_STENCIL_FUNC_NEVER,op,op,op,255,255);
-  int err=draw_rect_checked(pass ? (float)x0 : 0,pass ? (float)y0 : 0,
-                            pass ? (float)(x1-x0) : (float)R.w,
-                            pass ? (float)(y1-y0) : (float)R.h,0);
+  int err=draw_rect_checked(rx, ry, rw, rh, 0);
   if (err<0) { gxm_failure("clip mask",err); return; }
  }
+ R.stencil_has_box=1; R.stencil_x0=x0; R.stencil_y0=y0; R.stencil_x1=x1; R.stencil_y1=y1;
 #endif
  R.clip_x0=x0; R.clip_y0=y0; R.clip_x1=x1; R.clip_y1=y1;
  R.clip_on=1; stencil_test71(1);

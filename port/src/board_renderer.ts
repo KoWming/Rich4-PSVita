@@ -1160,15 +1160,29 @@ export class BoardRenderer {
   private wxBright = false;
   private wxNight = false;
   private wxSnapNext = true;
+  private wxConverged = false;
   private wxNow: WxLook = { ...WX_ZERO };
   private wxTarget: WxLook = { ...WX_ZERO };
-  private wxCacheKey = '';
+  private wxCacheDate = -1;
+  private wxCacheMap = -1;
+  private wxCacheSeed = -1;
   private wxCacheVal: ReturnType<typeof todayWeather> | null = null;
   private pickCancelRect: { x: number; y: number; w: number; h: number } | null = null;
 
   private tickAcc = 0;
   private alpha = 0;
   private ba = 1;
+  private bsRot = -1;
+  private bsZoom = -1;
+  private bsVx = NaN;
+  private bsVy = NaN;
+  private bsVw = NaN;
+  private bsVh = NaN;
+  private bsFy = NaN;
+  private bsCamX = NaN;
+  private bsCamY = NaN;
+  private bsShakeX = NaN;
+  private bsShakeY = NaN;
   private bb = 0;
   private bc = 0;
   private bd = 1;
@@ -1327,13 +1341,14 @@ export class BoardRenderer {
   private plateCorners = new Float32Array(256 * 8);
   private plateCols = new Uint32Array(256);
   private tmpMetrics = new Float32Array(4);
-  // Zero-alloc batched Kabukicho neon bloom pool (drawn in 1 single additive GXM draw call!)
+  // Zero-alloc batched Kabukicho neon bloom pool (quantized to 16 alpha buckets -> <= 6 GXM draws!)
   private readonly kbGlowRes = new Int32Array(220);
   private readonly kbGlowFr = new Int16Array(220);
   private readonly kbGlowX = new Float32Array(220);
   private readonly kbGlowY = new Float32Array(220);
   private readonly kbGlowSc = new Float32Array(220);
-  private readonly kbGlowA = new Float32Array(220);
+  private readonly kbGlowBuck = new Uint8Array(220);
+  private kbGlowBuckMask = 0;
   private kbGlowCount = 0;
   private kbCrowd: Crowd | null = null;
   private kbVehicles: KbVehicle[] = [];
@@ -1390,7 +1405,7 @@ export class BoardRenderer {
   private forkPlanCache: { who: number; node: number; lastNode: number; dir: number; sk: string; plan: Map<number, number> } | null = null;
   private jiqingBranchId: number | null = null;
 
-  // P2: Shengshi Sea Chart billowing clouds (`ui/sea-fog.ts` parity, zero per-frame allocs!)
+  // P2: Shengshi Sea Chart billowing clouds (incremental fogLog + ship delta, zero per-frame allocs!)
   private readonly seaFogN = 26;
   private readonly seaFogOpen = new Float32Array(26 * 26);
   private readonly seaFogWant = new Float32Array(26 * 26);
@@ -1401,13 +1416,28 @@ export class BoardRenderer {
   private readonly seaVisBuck = new Uint8Array(256);
   private readonly seaShipX = new Float32Array(16);
   private readonly seaShipY = new Float32Array(16);
-  private readonly seaPtX = new Float32Array(512);
-  private readonly seaPtY = new Float32Array(512);
-  private readonly seaPtR = new Float32Array(512);
+  private readonly seaShipPrevQ = new Int32Array(32);
+  private seaShipPrevN = 0;
+  private seaFogLogDone = 0;
+  private seaFogLitDone = 0;
+  private seaFogFirstSync = true;
+  private seaFogOpening = false;
   private readonly seaSeenIds = new Set<number>();
   private readonly seaLitSet = new Set<string>();
-  private seaFogSyncKey = '';
   private seaFogNoiseInit = false;
+  // Pre-resolved event pad metadata (avoids regex/string replace in 60Hz renderEventPads!)
+  private padMetaSrc: Record<number, string> | undefined = undefined;
+  private padMetaMap = new Map<number, { path: string; isGate: boolean; gateOpenPath: string; isMini: boolean; isGateLike: boolean }>();
+  // Zero-alloc scratch buffers for renderSideMinimap lot & player batching
+  private readonly mmMarkX = new Float32Array(192);
+  private readonly mmMarkY = new Float32Array(192);
+  private readonly mmMarkSz = new Float32Array(192);
+  private readonly mmMarkCol = new Uint32Array(192);
+  private readonly mmPlX = new Float32Array(8);
+  private readonly mmPlY = new Float32Array(8);
+  private readonly mmPlR = new Float32Array(8);
+  private readonly mmPlChar = new Int8Array(8);
+  private readonly mmPlCol = new Uint32Array(8);
   private readonly facTagPool: { tag: string; qx: number; y0: number; tw: number }[] = [];
 
   bindGame(game: Game, art: VitaMapArt) {
@@ -1427,7 +1457,16 @@ export class BoardRenderer {
     this.jiqingBranchId = null;
     this.seaFogOpen.fill(0);
     this.seaFogWant.fill(0);
-    this.seaFogSyncKey = '';
+    this.seaFogLogDone = 0;
+    this.seaFogLitDone = 0;
+    this.seaFogFirstSync = true;
+    this.seaFogOpening = false;
+    this.seaShipPrevN = 0;
+    this.seaShipPrevQ.fill(-999999);
+    this.seaSeenIds.clear();
+    this.padMetaSrc = undefined;
+    this.padMetaMap.clear();
+    this.bsRot = -1;
     if (!this.seaFogNoiseInit) {
       let s = 1234567;
       for (let i = 0; i < this.seaFogNoise.length; i++) {
@@ -1447,9 +1486,12 @@ export class BoardRenderer {
     this.fireworks.length = 0;
     this.infoPopup = null;
     this.wxBright = climateOf(game.settings.mapId) === 'sapporo';
-    this.wxCacheKey = '';
+    this.wxCacheDate = -1;
+    this.wxCacheMap = -1;
+    this.wxCacheSeed = -1;
     this.wxCacheVal = null;
     this.wxSnapNext = true;
+    this.wxConverged = false;
     this.wxBoltN = 0;
     this.wxBoltAt = -1e9;
     this.wxFlashAt = -1e9;
@@ -1497,6 +1539,8 @@ export class BoardRenderer {
 
     // Pre-cache ground tile path strings (zero per-frame string concat) & pre-warm map tiles nearest-first!
     this.loadGroundTilesFor(art);
+    // Pre-bake fork-arrow SDF atlas during map load (eliminates first-frame 114K-op SDF hitch!)
+    if (!art.sea) this.ensureForkArrowTex();
     for (const d of [0, 1, 2, 3, 4, 5, 6, 7]) bank.warmSprite('Panel', d, d === 0, true);
     bank.warmSprite('Data', 2, false, true);
     bank.warmSprite('map', 24);
@@ -2260,6 +2304,32 @@ export class BoardRenderer {
   }
 
   private syncBasis() {
+    if (
+      this.bsRot === this.rot &&
+      this.bsZoom === this.zoom &&
+      this.bsVx === this.viewX &&
+      this.bsVy === this.viewY &&
+      this.bsVw === this.viewW &&
+      this.bsVh === this.viewH &&
+      this.bsFy === this.fy &&
+      this.bsCamX === this.cam.x &&
+      this.bsCamY === this.cam.y &&
+      this.bsShakeX === this.shakeX &&
+      this.bsShakeY === this.shakeY
+    ) {
+      return;
+    }
+    this.bsRot = this.rot;
+    this.bsZoom = this.zoom;
+    this.bsVx = this.viewX;
+    this.bsVy = this.viewY;
+    this.bsVw = this.viewW;
+    this.bsVh = this.viewH;
+    this.bsFy = this.fy;
+    this.bsCamX = this.cam.x;
+    this.bsCamY = this.cam.y;
+    this.bsShakeX = this.shakeX;
+    this.bsShakeY = this.shakeY;
     const th = ((-22.5 + 45 * this.rot) * Math.PI) / 180;
     const z = this.zoom;
     const cos = Math.cos(th);
@@ -3166,7 +3236,7 @@ export class BoardRenderer {
     // 1. Continuous 60 FPS turn-based actor walking (ZERO per-tile discrete tick stalls!) + Realtime glides
     const stepDt = Math.min(dtMs, 40);
     if (this.movers.size > 0) {
-      for (const [id, m] of [...this.movers.entries()]) {
+      for (const [id, m] of this.movers) {
         const a = this.actors.get(id);
         if (!a || a.phase !== 1) {
           this.movers.delete(id);
@@ -3925,6 +3995,7 @@ export class BoardRenderer {
     // 4. Collect Y-Sorted World Sprites into pre-allocated pool (ZERO closure/object allocations!)
     this.sortCount = 0;
     this.kbGlowCount = 0;
+    this.kbGlowBuckMask = 0;
     this.kbPhoneCount = 0;
     this.kbStrobeCount = 0;
     this.kbSteamCount = 0;
@@ -4166,7 +4237,19 @@ export class BoardRenderer {
             const di = idxs[k];
             const d = decors[di];
             if (isKb && this.mapAnimEnabled && kbCovers(d.x, d.y)) continue;
-            if (this.ah11Towers.length > 0 && this.ah11Towers.some(t => Math.max(Math.abs(t.x - d.x), Math.abs(t.y - d.y)) <= 72)) continue;
+            if (this.ah11Towers.length > 0) {
+              let blocked = false;
+              for (let ti = 0; ti < this.ah11Towers.length; ti++) {
+                const t = this.ah11Towers[ti];
+                const dx = t.x - d.x;
+                const dy = t.y - d.y;
+                if ((dx < 0 ? -dx : dx) <= 72 && (dy < 0 ? -dy : dy) <= 72) {
+                  blocked = true;
+                  break;
+                }
+              }
+              if (blocked) continue;
+            }
             const sx = px0 + ba * d.x + bc * d.y;
             const sy = py0 + bb * d.x + bd * d.y;
             if (sx <= vxD0 || sx >= vxD1 || sy <= vyD0 || sy >= vyD1) continue;
@@ -4734,6 +4817,26 @@ export class BoardRenderer {
     const z = this.zoom;
     const padSc = this.art.padScale ?? 1;
     const padImages = this.art.padImages;
+    if (padImages && this.padMetaSrc !== padImages) {
+      this.padMetaSrc = padImages;
+      this.padMetaMap.clear();
+      for (const [kStr, p] of Object.entries(padImages)) {
+        const ki = Number(kStr);
+        if (!Number.isInteger(ki) || !p) continue;
+        const isGate = /pad-gate\.png$/i.test(p);
+        this.padMetaMap.set(ki, {
+          path: p,
+          isGate,
+          gateOpenPath: isGate ? p.replace(/pad-gate\.png$/i, 'pad-gate-open.png') : p,
+          isMini: MINI_GAME_PAD_RE.test(p),
+          isGateLike: isGate || /pad-gate-open\.png$/i.test(p),
+        });
+      }
+    }
+    const isClassicCutout = g.settings.mapId < 100;
+    const BIG_PAD_SCALE = isClassicCutout ? 1.0 : 0.58;
+    const hasCasinoPads = !!((g.rules as unknown as { slots?: unknown } | undefined)?.slots || g.settings.mapId === 105);
+    const gateShownOpen = this.art.sea ? (g.rules as unknown as { gateShownOpen?: (id: number) => boolean } | undefined)?.gateShownOpen : undefined;
     const nodeBase = b.nodeBase ?? 0;
     const specials = b.specials;
     const nodes = b.nodes;
@@ -4756,11 +4859,6 @@ export class BoardRenderer {
           const py = py0 + bb * n.x + bd * n.y;
           if (px < -70 || px > vxMax || py < vyMin || py > SCREEN_H + 70) continue;
 
-          // Classic maps 0..7 have concave circular road cutouts sized 1:1 for original 124x92 map#24 discs
-          // (exact upstream board-view.ts:2344 -> scale 1.0 so road edges seamlessly meet every circular pad!).
-          // Remake continuous-road maps (100..107) keep compact 0.58 big discs inside painted lanes.
-          const isClassicCutout = g.settings.mapId < 100;
-          const BIG_PAD_SCALE = isClassicCutout ? 1.0 : 0.58;
           if (n.event === 17 || n.event === 18) {
             bank.drawSprite('map', n.event === 17 ? 9017 : 9018, 0, px, py, z * BIG_PAD_SCALE);
             continue;
@@ -4782,43 +4880,25 @@ export class BoardRenderer {
           }
 
           // Upstream board-view.ts:2291-2301: 大富翁城 (map 105) custom luxury pads (21=slot, 22=sicbo, 23=roulette, 24=hilo)
-          // MUST run BEFORE legacy n.aux === 29 ("On sale ITEM") fallback!
-          const cpad =
-            CASINO_PAD[n.event] && ((g.rules as unknown as { slots?: unknown } | undefined)?.slots || g.settings.mapId === 105)
-              ? CASINO_PAD[n.event]
-              : '';
+          const cpad = hasCasinoPads ? CASINO_PAD[n.event] : '';
           if (cpad) {
             const tex = bank.pic(`maps/remake/casino/lux/pad-${cpad}.png`);
             if (tex) {
               const dw = 50 * z;
-              const dh = (dw * (tex.h / Math.max(1, tex.w))) * 0.74;
+              const dh = dw * (tex.h * tex.invW) * 0.74;
               draw.quad(tex.id, px - dw * 0.5, py - dh * 0.5, dw, dh);
             }
             continue;
           }
 
-          let ownPadPath = padImages?.[n.id - nodeBase];
-          if (ownPadPath) {
-            // Upstream board-view.ts:2307-2310: swap pad-gate -> pad-gate-open once a sea gate unlocks!
-            if (
-              this.art.sea &&
-              /pad-gate\.png$/i.test(ownPadPath) &&
-              (g.rules as unknown as { gateShownOpen?: (id: number) => boolean } | undefined)?.gateShownOpen?.(n.id)
-            ) {
-              ownPadPath = ownPadPath.replace(/pad-gate\.png$/i, 'pad-gate-open.png');
-            }
+          const pm = padImages ? this.padMetaMap.get(n.id - nodeBase) : undefined;
+          if (pm) {
+            const ownPadPath = pm.isGate && gateShownOpen?.call(g.rules, n.id) ? pm.gateOpenPath : pm.path;
             const tex = bank.pic(ownPadPath);
             if (tex) {
-              // Compact special road-node discs on 長安 / 清明 / 南京 / 海圖 so pads stay flush inside lanes
-              const targetWorldW = MINI_GAME_PAD_RE.test(ownPadPath)
-                ? 54
-                : tex.w <= 200
-                  ? tex.w * 1.05 * 0.25
-                  : /pad-gate(-open)?\.png$/i.test(ownPadPath)
-                    ? 78
-                    : 96;
+              const targetWorldW = pm.isMini ? 54 : tex.w <= 200 ? tex.w * 1.05 * 0.25 : pm.isGateLike ? 78 : 96;
               const dw = targetWorldW * z * padSc;
-              const dh = dw * (tex.h / Math.max(1, tex.w));
+              const dh = dw * (tex.h * tex.invW);
               if (specials?.[n.id] === 'yard') {
                 const pulse = 0.5 + 0.5 * Math.sin(nowMs / 700);
                 draw.fillEllipse(px, py, dw * 0.68, dh * 0.68, argb(95 + Math.round(75 * pulse), 255, 215, 90), 12, true);
@@ -5028,32 +5108,46 @@ export class BoardRenderer {
       draw.quad4v(tex, fp[o], fp[o + 1] + extrude, fp[o + 2], fp[o + 3] + extrude, fp[o + 4], fp[o + 5] + extrude, fp[o + 6], fp[o + 7] + extrude, uH0, vR0, uH1, vR01, haloCol);
       draw.quad4v(tex, fp[o], fp[o + 1], fp[o + 2], fp[o + 3], fp[o + 4], fp[o + 5], fp[o + 6], fp[o + 7], uH0, vR0, uH1, vR01, haloCol);
     }
-    // Pass 3: Solid 3D extruded dark body (bottom + mid slice eliminates wing-tip notch!) + bottom outline
+    // Pass 3: Solid 3D extruded dark body + bottom outline, batched by tint (3*N -> 3 GXM draws!)
     const halfExt = extrude * 0.5;
     for (let a = 0; a < nArrows; a++) {
       const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1] + extrude, fp[o + 2], fp[o + 3] + extrude, fp[o + 4], fp[o + 5] + extrude, fp[o + 6], fp[o + 7] + extrude, uF0, vR1, uF1, vR11, darkCol);
+    }
+    for (let a = 0; a < nArrows; a++) {
+      const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1] + extrude, fp[o + 2], fp[o + 3] + extrude, fp[o + 4], fp[o + 5] + extrude, fp[o + 6], fp[o + 7] + extrude, uO0, vR1, uO1, vR11, rimCol);
+    }
+    for (let a = 0; a < nArrows; a++) {
+      const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1] + halfExt, fp[o + 2], fp[o + 3] + halfExt, fp[o + 4], fp[o + 5] + halfExt, fp[o + 6], fp[o + 7] + halfExt, uF0, vR1, uF1, vR11, darkCol);
     }
-    // Pass 4: Bright top face + smooth tail-to-tip highlight gradient + crisp rounded-join dark ink outline
+    // Pass 4: Bright top face -> highlight gradient -> rounded-join ink outline, batched by tint (3*N -> 3 GXM draws!)
     for (let a = 0; a < nArrows; a++) {
       const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1], fp[o + 2], fp[o + 3], fp[o + 4], fp[o + 5], fp[o + 6], fp[o + 7], uF0, vR1, uF1, vR11, baseCol);
+    }
+    for (let a = 0; a < nArrows; a++) {
+      const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1], fp[o + 2], fp[o + 3], fp[o + 4], fp[o + 5], fp[o + 6], fp[o + 7], uG0, vR1, uG1, vR11, hiCol);
+    }
+    for (let a = 0; a < nArrows; a++) {
+      const o = a * 16 + 8;
       draw.quad4v(tex, fp[o], fp[o + 1], fp[o + 2], fp[o + 3], fp[o + 4], fp[o + 5], fp[o + 6], fp[o + 7], uO0, vR1, uO1, vR11, rimCol);
     }
   }
 
   private pushKbGlow(res: number, fr: number, sx: number, sy: number, sc: number, a01: number) {
-    if (this.kbGlowCount >= 220) return;
+    if (this.kbGlowCount >= 220 || a01 <= 0.02) return;
     const i = this.kbGlowCount++;
+    const bk = a01 >= 1 ? 15 : Math.max(0, Math.min(15, (a01 * 15 + 0.5) | 0));
     this.kbGlowRes[i] = res;
     this.kbGlowFr[i] = fr;
     this.kbGlowX[i] = sx;
     this.kbGlowY[i] = sy;
     this.kbGlowSc[i] = sc;
-    this.kbGlowA[i] = a01;
+    this.kbGlowBuck[i] = bk;
+    this.kbGlowBuckMask |= 1 << bk;
   }
 
   /** Upstream kb-ambient.ts:376-435: Outer avenues (職安通り / 靖國通り / 明治通り) & Seibu-Shinjuku rail + platform. */
@@ -5651,12 +5745,20 @@ export class BoardRenderer {
 
   /** Renders Kabukicho batched pre-baked neon bloom + video screen + Kaiju eyes + steam + phone/strobe lights. */
   private renderKbLightAndFx(nowMs: number, z: number) {
-    // Pass 1: ALL visible glowing building & vending-machine neon blooms in 1 SINGLE BATCHED GXM DRAW CALL!
+    // Pass 1: Quantize neon blooms into 16 alpha buckets -> collapses 40-100 GXM draws to <= 8 batched draws!
     if (this.kbGlowCount > 0 && (bank.kbNeonTex || bank.ensureKbNeon())) {
       const n = this.kbGlowCount;
-      for (let i = 0; i < n; i++) {
-        bank.drawKbNeon(this.kbGlowRes[i], this.kbGlowFr[i], this.kbGlowX[i], this.kbGlowY[i], this.kbGlowSc[i], this.kbGlowA[i]);
+      const mask = this.kbGlowBuckMask;
+      const bks = this.kbGlowBuck;
+      for (let bk = 0; bk < 16; bk++) {
+        if ((mask & (1 << bk)) === 0) continue;
+        const a01 = (bk + 1) / 16;
+        for (let i = 0; i < n; i++) {
+          if (bks[i] !== bk) continue;
+          bank.drawKbNeon(this.kbGlowRes[i], this.kbGlowFr[i], this.kbGlowX[i], this.kbGlowY[i], this.kbGlowSc[i], a01);
+        }
       }
+      this.kbGlowBuckMask = 0;
     }
 
     // Pass 2: Giant Video Screen (map/1763) animated hue-cycling rainbow + white sweep strictly inside cyan mask!
@@ -5666,45 +5768,71 @@ export class BoardRenderer {
       const seg = Math.floor(h / 60) % 6;
       const f = h / 60 - Math.floor(h / 60);
       const q = 1 - f;
-      const [rr, gg, bb] =
-        seg === 0 ? [1, f, 0.25] :
-        seg === 1 ? [q, 1, 0.25] :
-        seg === 2 ? [0.25, 1, f] :
-        seg === 3 ? [0.25, q, 1] :
-        seg === 4 ? [f, 0.25, 1] : [1, 0.25, q];
+      let rr = 1, gg = 0.25, bb = q;
+      if (seg === 0) { rr = 1; gg = f; bb = 0.25; }
+      else if (seg === 1) { rr = q; gg = 1; bb = 0.25; }
+      else if (seg === 2) { rr = 0.25; gg = 1; bb = f; }
+      else if (seg === 3) { rr = 0.25; gg = q; bb = 1; }
+      else if (seg === 4) { rr = f; gg = 0.25; bb = 1; }
       const flash = (st % 6) < 0.16 ? 0.55 : 0;
-      const r = Math.min(255, Math.round((rr * 220 + flash * 255)));
-      const g = Math.min(255, Math.round((gg * 220 + flash * 255)));
-      const b = Math.min(255, Math.round((bb * 220 + flash * 255)));
+      const r = Math.min(255, Math.round(rr * 220 + flash * 255));
+      const g = Math.min(255, Math.round(gg * 220 + flash * 255));
+      const b = Math.min(255, Math.round(bb * 220 + flash * 255));
       bank.drawKbVideoScreen(this.kbVideoFr, this.kbVideoX, this.kbVideoY, z, argb(190, r, g, b), true);
     }
 
-    // Pass 3: Additive point lights (Kaiju per-frame eyes & mouth smoke, cyan phoneGlow, 6Hz police/ambulance roof strobe)
+    // Pass 3: Additive point lights batched together (Kaiju eye halos + phoneGlow + 6Hz roof strobe -> 0 blend toggles!)
     const t = nowMs * 0.001;
+    let kaijuBlinking = false;
+    let kaijuACore = 0;
+    let kaijuEyes: readonly [number, number, number][] | null = null;
     if (!Number.isNaN(this.kbKaijuX)) {
       const kFr = this.kbKaijuFr & 7;
-      const eyes = KB_KAIJU_EYES[kFr] ?? [];
-      const mouth = KB_KAIJU_MOUTH[kFr];
-      const kx = this.kbKaijuX;
-      const ky = this.kbKaijuY;
-      if (eyes.length > 0) {
-        const blinkCycle = t % 5.6;
-        const blinking = blinkCycle > 5.44;
-        const g0 = 0.6 + 0.4 * Math.sin(2.2 * t);
-        const aHalo = Math.round(185 * g0);
-        const aCore = Math.round((0.35 + 0.35 * g0) * 255);
-        for (let ei = 0; ei < eyes.length; ei++) {
-          const [ex, ey, er] = eyes[ei];
-          const px = kx + ex * z;
-          const py = ky + ey * z;
-          if (blinking) {
-            draw.fillEllipse(px, py, er * z, er * 0.42 * z, 0xff5b4bb5, 8);
-          } else {
-            draw.softGlowCircle(px, py, er * 2.1 * z, 0xffc440, aHalo, true);
-            draw.circle(px, py, Math.max(1.8, er * 0.46 * z), argb(aCore, 255, 224, 96));
+      const eyes = KB_KAIJU_EYES[kFr];
+      if (eyes && eyes.length > 0) {
+        kaijuEyes = eyes;
+        kaijuBlinking = (t % 5.6) > 5.44;
+        if (!kaijuBlinking) {
+          const g0 = 0.6 + 0.4 * Math.sin(2.2 * t);
+          const aHalo = Math.round(185 * g0);
+          kaijuACore = Math.round((0.35 + 0.35 * g0) * 255);
+          for (let ei = 0; ei < eyes.length; ei++) {
+            const e = eyes[ei];
+            draw.softGlowCircle(this.kbKaijuX + e[0] * z, this.kbKaijuY + e[1] * z, e[2] * 2.1 * z, 0xffc440, aHalo, true);
           }
         }
       }
+    }
+    for (let i = 0; i < this.kbPhoneCount; i++) {
+      draw.softGlowCircle(this.kbPhoneX[i], this.kbPhoneY[i], 7 * z, 0x8ce4ff, 195, true);
+    }
+    if (this.kbStrobeCount > 0) {
+      const onLeft = (Math.floor(t * 12) & 1) === 0;
+      const offX = (onLeft ? -4 : 4) * z;
+      for (let i = 0; i < this.kbStrobeCount; i++) {
+        draw.softGlowCircle(this.kbStrobeX[i] + offX, this.kbStrobeY[i], 15 * z, 0xff2626, 230, true);
+      }
+    }
+
+    // Pass 3b: Non-additive Kaiju eye cores / blink lids + mouth smoke
+    if (!Number.isNaN(this.kbKaijuX)) {
+      const kx = this.kbKaijuX;
+      const ky = this.kbKaijuY;
+      if (kaijuEyes) {
+        if (kaijuBlinking) {
+          for (let ei = 0; ei < kaijuEyes.length; ei++) {
+            const e = kaijuEyes[ei];
+            draw.fillEllipse(kx + e[0] * z, ky + e[1] * z, e[2] * z, e[2] * 0.42 * z, 0xff5b4bb5, 8);
+          }
+        } else {
+          const coreCol = argb(kaijuACore, 255, 224, 96);
+          for (let ei = 0; ei < kaijuEyes.length; ei++) {
+            const e = kaijuEyes[ei];
+            draw.circle(kx + e[0] * z, ky + e[1] * z, Math.max(1.8, e[2] * 0.46 * z), coreCol);
+          }
+        }
+      }
+      const mouth = KB_KAIJU_MOUTH[this.kbKaijuFr & 7];
       if (mouth) {
         const smk = t % 8.5;
         if (smk < 2.2) {
@@ -5719,32 +5847,23 @@ export class BoardRenderer {
         }
       }
     }
-    for (let i = 0; i < this.kbPhoneCount; i++) {
-      draw.softGlowCircle(this.kbPhoneX[i], this.kbPhoneY[i], 7 * z, 0x8ce4ff, 195, true);
-    }
-    if (this.kbStrobeCount > 0) {
-      const onLeft = (Math.floor(t * 12) & 1) === 0;
-      for (let i = 0; i < this.kbStrobeCount; i++) {
-        draw.softGlowCircle(
-          this.kbStrobeX[i] + (onLeft ? -4 : 4) * z,
-          this.kbStrobeY[i],
-          15 * z,
-          0xff2626,
-          230,
-          true,
-        );
-      }
-    }
 
-    // Pass 4: Rising translucent steam puffs above ramen stalls (1764 / 1823..1825) & izakaya (type 10)
-    for (let i = 0; i < this.kbSteamCount; i++) {
-      const sx = this.kbSteamX[i];
-      const sy = this.kbSteamY[i];
-      for (let p = 0; p < 2; p++) {
-        const u = ((t * 0.55 + i * 0.31 + p * 0.5) % 1);
-        const a = Math.round(Math.sin(u * Math.PI) * 78);
-        if (a > 6) {
-          draw.circle(sx + Math.sin(u * 5 + i) * 5 * z, sy - u * 26 * z, (3.2 + u * 5.2) * z, argb(a, 240, 244, 255));
+    // Pass 4: Rising translucent steam puffs quantized to 4 alpha buckets (collapses ~30 draws -> <= 4 GXM draws!)
+    if (this.kbSteamCount > 0) {
+      const STEAM_A = [20, 40, 60, 78];
+      for (let bk = 0; bk < 4; bk++) {
+        const col = argb(STEAM_A[bk], 240, 244, 255);
+        for (let i = 0; i < this.kbSteamCount; i++) {
+          const sx = this.kbSteamX[i];
+          const sy = this.kbSteamY[i];
+          for (let p = 0; p < 2; p++) {
+            const u = (t * 0.55 + i * 0.31 + p * 0.5) % 1;
+            const sn = Math.sin(u * Math.PI);
+            if (sn <= 0.08) continue;
+            const ubk = sn >= 0.8 ? 3 : sn >= 0.55 ? 2 : sn >= 0.3 ? 1 : 0;
+            if (ubk !== bk) continue;
+            draw.circle(sx + Math.sin(u * 5 + i) * 5 * z, sy - u * 26 * z, (3.2 + u * 5.2) * z, col);
+          }
         }
       }
     }
@@ -5826,19 +5945,70 @@ export class BoardRenderer {
     const px0 = this.px0, py0 = this.py0;
     const ba = this.ba, bb = this.bb, bc = this.bc, bd = this.bd;
     const fh = 92 * z;
-    const fw = fh * (tex.w / Math.max(1, tex.h));
-    const drawFlagAt = (wx: number, wy: number) => {
-      const sx = px0 + ba * wx + bc * wy;
-      const sy = py0 + bb * wx + bd * wy;
-      if (sx < this.viewX - 60 || sx > this.viewX + this.viewW + 60 || sy < this.viewY - 100 || sy > SCREEN_H + 60) return;
-      draw.quad(tex.id, sx - fw * 0.5, sy - fh, fw, fh);
-    };
-    for (const l of g.board.lands) {
-      if (lotFlag.call(g.rules, l.id + 2000)) drawFlagAt(l.x, l.y);
+    const fw = fh * (tex.w * tex.invH);
+    const halfW = fw * 0.5;
+    const vxMin = this.viewX - 60, vxMax = this.viewX + this.viewW + 60;
+    const vyMin = this.viewY - 100, vyMax = SCREEN_H + 60;
+    const lands = g.board.lands;
+    for (let i = 0; i < lands.length; i++) {
+      const l = lands[i];
+      if (!lotFlag.call(g.rules, l.id + 2000)) continue;
+      const sx = px0 + ba * l.x + bc * l.y;
+      const sy = py0 + bb * l.x + bd * l.y;
+      if (sx < vxMin || sx > vxMax || sy < vyMin || sy > vyMax) continue;
+      draw.quad(tex.id, sx - halfW, sy - fh, fw, fh);
     }
-    for (const fa of g.board.facilities) {
-      if (lotFlag.call(g.rules, fa.id + 4000)) drawFlagAt(fa.x, fa.y);
+    const facs = g.board.facilities;
+    for (let i = 0; i < facs.length; i++) {
+      const fa = facs[i];
+      if (!lotFlag.call(g.rules, fa.id + 4000)) continue;
+      const sx = px0 + ba * fa.x + bc * fa.y;
+      const sy = py0 + bb * fa.x + bd * fa.y;
+      if (sx < vxMin || sx > vxMax || sy < vyMin || sy > vyMax) continue;
+      draw.quad(tex.id, sx - halfW, sy - fh, fw, fh);
     }
+  }
+
+  private stampSeaFogPoint(px: number, py: number, openR: number, lo: number, cell: number, N: number) {
+    const soft = 64;
+    const far = openR + soft + 48;
+    const farSq = far * far;
+    const q = Math.imul(Math.floor(px / 48) + 9973, 73856093) ^ Math.imul(Math.floor(py / 48) + 7919, 19349663);
+    const ph1 = ((q >>> 0) % 628) * 0.01;
+    const ph2 = (((q >>> 10) >>> 0) % 628) * 0.01;
+    const invCell = 1 / cell;
+    const c0 = Math.max(0, Math.floor((px - far - lo) * invCell));
+    const c1 = Math.min(N - 1, Math.ceil((px + far - lo) * invCell));
+    const r0 = Math.max(0, Math.floor((py - far - lo) * invCell));
+    const r1 = Math.min(N - 1, Math.ceil((py + far - lo) * invCell));
+    const want = this.seaFogWant;
+    const noise = this.seaFogNoise;
+    const invSoft = 1 / soft;
+    const baseReach = openR + soft;
+    let grew = false;
+    for (let r = r0; r <= r1; r++) {
+      const cy = lo + (r + 0.5) * cell;
+      const dy = cy - py;
+      const dy2 = dy * dy;
+      const rowBase = r * N;
+      for (let c = c0; c <= c1; c++) {
+        const cx = lo + (c + 0.5) * cell;
+        const dx = cx - px;
+        const d2 = dx * dx + dy2;
+        if (d2 > farSq) continue;
+        const idx = rowBase + c;
+        if (want[idx] >= 0.999) continue;
+        const d = Math.sqrt(d2);
+        const ang = Math.atan2(dy, dx);
+        const reach = baseReach * (1 + 0.24 * (0.62 * Math.sin(2 * ang + ph1) + 0.38 * Math.sin(5 * ang + ph2)));
+        let v = (reach - d + (noise[idx] - 0.5) * 34) * invSoft;
+        if (v <= want[idx]) continue;
+        if (v > 1) v = 1;
+        want[idx] = v;
+        grew = true;
+      }
+    }
+    if (grew) this.seaFogOpening = true;
   }
 
   private renderSeaFog(nowMs: number) {
@@ -5862,11 +6032,46 @@ export class BoardRenderer {
     const lit = sea?.s?.lit ?? [];
     const regionOf = sea?.regionOf;
 
-    // Include live gliding ship positions (atActor) so moving ships part fog smoothly! (Zero per-frame allocations)
-    let shipSig = '';
+    // 1. Incrementally stamp ONLY newly visited fogLog nodes & newly lit regions (O(1) per step instead of O(512*100)!)
+    if (fogLog.length < this.seaFogLogDone || lit.length < this.seaFogLitDone) {
+      this.seaFogWant.fill(0);
+      this.seaFogOpen.fill(0);
+      this.seaSeenIds.clear();
+      this.seaFogLogDone = 0;
+      this.seaFogLitDone = 0;
+      this.seaFogFirstSync = true;
+      this.seaShipPrevN = 0;
+    }
+    if (fogLog.length > this.seaFogLogDone) {
+      for (let i = this.seaFogLogDone; i < fogLog.length; i++) {
+        const nid = fogLog[i];
+        if (!nid || this.seaSeenIds.has(nid)) continue;
+        const n = nodeById(b, nid);
+        if (n) {
+          this.seaSeenIds.add(nid);
+          this.stampSeaFogPoint(n.x, n.y, 148, lo, cell, N);
+        }
+      }
+      this.seaFogLogDone = fogLog.length;
+    }
+    if (lit.length > this.seaFogLitDone && regionOf) {
+      this.seaLitSet.clear();
+      for (let i = this.seaFogLitDone; i < lit.length; i++) this.seaLitSet.add(lit[i]);
+      for (let i = 0; i < b.nodes.length; i++) {
+        const n = b.nodes[i];
+        const r = regionOf.get(n.id);
+        if (r && this.seaLitSet.has(r)) {
+          this.stampSeaFogPoint(n.x, n.y, 336, lo, cell, N);
+        }
+      }
+      this.seaFogLitDone = lit.length;
+    }
+
+    // 2. Incrementally stamp ONLY ships whose quantized 24px cell changed (zero shipSig string alloc!)
     let nShips = 0;
     const shX = this.seaShipX;
     const shY = this.seaShipY;
+    const prevQ = this.seaShipPrevQ;
     for (let i = 0; i < g.players.length; i++) {
       const p = g.players[i];
       if (!p.bankrupt && p.placed) {
@@ -5875,115 +6080,69 @@ export class BoardRenderer {
         if (pos && nShips < 16) {
           shX[nShips] = pos.x;
           shY[nShips] = pos.y;
+          const qx = Math.round(pos.x / 24);
+          const qy = Math.round(pos.y / 24);
+          if (nShips >= this.seaShipPrevN || prevQ[nShips * 2] !== qx || prevQ[nShips * 2 + 1] !== qy) {
+            prevQ[nShips * 2] = qx;
+            prevQ[nShips * 2 + 1] = qy;
+            this.stampSeaFogPoint(pos.x, pos.y, 164, lo, cell, N);
+          }
           nShips++;
-          shipSig += `${Math.round(pos.x / 24)},${Math.round(pos.y / 24)};`;
         }
       }
     }
-    const key = `${fogLog.length}:${lit.length}:${shipSig}`;
-    const firstSync = this.seaFogSyncKey === '';
-    if (key !== this.seaFogSyncKey) {
-      this.seaFogSyncKey = key;
-      let nPts = 0;
-      const ptX = this.seaPtX;
-      const ptY = this.seaPtY;
-      const ptR = this.seaPtR;
-      const seenIds = this.seaSeenIds;
-      seenIds.clear();
-      const pushNode = (nid: number, openR: number) => {
-        if (!nid || nPts >= 512 || seenIds.has(nid)) return;
-        const n = nodeById(b, nid);
-        if (n) {
-          seenIds.add(nid);
-          ptX[nPts] = n.x;
-          ptY[nPts] = n.y;
-          ptR[nPts] = openR;
-          nPts++;
-        }
-      };
-      for (let i = 0; i < fogLog.length; i++) pushNode(fogLog[i], 148);
-      for (let i = 0; i < nShips && nPts < 512; i++) {
-        ptX[nPts] = shX[i];
-        ptY[nPts] = shY[i];
-        ptR[nPts] = 164;
-        nPts++;
-      }
-      if (lit.length > 0 && regionOf) {
-        const litSet = this.seaLitSet;
-        litSet.clear();
-        for (let i = 0; i < lit.length; i++) litSet.add(lit[i]);
-        for (let i = 0; i < b.nodes.length; i++) {
-          const n = b.nodes[i];
-          const r = regionOf.get(n.id);
-          // Upstream sea-fog.ts: lit regions clear at LIT_R = 7*48 = 336px!
-          if (r && litSet.has(r)) pushNode(n.id, 336);
-        }
-      }
+    this.seaShipPrevN = nShips;
 
-      const soft = 64;
-      for (let k = 0; k < nPts; k++) {
-        const px = ptX[k];
-        const py = ptY[k];
-        const openR = ptR[k];
-        const far = openR + soft + 48;
-        const farSq = far * far;
-        const q = Math.imul(Math.floor(px / 48) + 9973, 73856093) ^ Math.imul(Math.floor(py / 48) + 7919, 19349663);
-        const ph1 = ((q >>> 0) % 628) / 100;
-        const ph2 = (((q >>> 10) >>> 0) % 628) / 100;
-        const c0 = Math.max(0, Math.floor((px - far - lo) / cell));
-        const c1 = Math.min(N - 1, Math.ceil((px + far - lo) / cell));
-        const r0 = Math.max(0, Math.floor((py - far - lo) / cell));
-        const r1 = Math.min(N - 1, Math.ceil((py + far - lo) / cell));
-        for (let r = r0; r <= r1; r++) {
-          const cy = lo + (r + 0.5) * cell;
-          const dy = cy - py;
-          const dy2 = dy * dy;
-          for (let c = c0; c <= c1; c++) {
-            const cx = lo + (c + 0.5) * cell;
-            const dx = cx - px;
-            const d2 = dx * dx + dy2;
-            if (d2 > farSq) continue;
-            const idx = r * N + c;
-            const d = Math.sqrt(d2);
-            const ang = Math.atan2(dy, dx);
-            const reach = (openR + soft) * (1 + 0.24 * (0.62 * Math.sin(2 * ang + ph1) + 0.38 * Math.sin(5 * ang + ph2)));
-            const v = Math.max(0, Math.min(1, (reach - d + (this.seaFogNoise[idx] - 0.5) * 34) / soft));
-            if (v > this.seaFogWant[idx]) this.seaFogWant[idx] = v;
+    if (this.seaFogFirstSync) {
+      this.seaFogOpen.set(this.seaFogWant);
+      this.seaFogFirstSync = false;
+      this.seaFogOpening = false;
+    } else if (this.seaFogOpening) {
+      // Smoothly part newly-explored clouds over ~0.4s, then early-out once converged!
+      let stillOpening = false;
+      const open = this.seaFogOpen;
+      const want = this.seaFogWant;
+      const noise = this.seaFogNoise;
+      for (let i = 0; i < open.length; i++) {
+        const w = want[i];
+        if (open[i] < w) {
+          const nv = open[i] + 0.045 + 0.03 * noise[i];
+          if (nv < w) {
+            open[i] = nv;
+            stillOpening = true;
+          } else {
+            open[i] = w;
           }
         }
       }
-      if (firstSync) {
-        this.seaFogOpen.set(this.seaFogWant);
-      }
+      this.seaFogOpening = stillOpening;
     }
 
-    // Smoothly part newly-explored clouds over ~0.4s
-    for (let i = 0; i < this.seaFogOpen.length; i++) {
-      const w = this.seaFogWant[i];
-      if (this.seaFogOpen[i] < w) {
-        this.seaFogOpen[i] = Math.min(w, this.seaFogOpen[i] + 0.045 + 0.03 * this.seaFogNoise[i]);
-      }
-    }
-
-    // Render drifting top-lit billowing cloud puffs using single-pass pre-composited seaCloud skin (-63% overdraw, -67% draws!)
+    // 3. Inline zero-alloc 4-corner inverse projection for visible fog grid window
     const z = this.zoom;
     const vx0 = this.viewX;
     const vx1 = this.viewX + this.viewW;
     const vy0 = this.viewY;
     const vy1 = this.viewY + this.viewH;
     const margin = cell * 1.45 * z;
-    const c00 = this.unproject(vx0 - margin, vy0 - margin);
-    const c10 = this.unproject(vx1 + margin, vy0 - margin);
-    const c01 = this.unproject(vx0 - margin, vy1 + margin);
-    const c11 = this.unproject(vx1 + margin, vy1 + margin);
-    const wxMin = Math.min(c00.x, c10.x, c01.x, c11.x);
-    const wxMax = Math.max(c00.x, c10.x, c01.x, c11.x);
-    const wyMin = Math.min(c00.y, c10.y, c01.y, c11.y);
-    const wyMax = Math.max(c00.y, c10.y, c01.y, c11.y);
-    const rMin = Math.max(0, Math.floor((wyMin - lo) / cell) - 1);
-    const rMax = Math.min(N - 1, Math.ceil((wyMax - lo) / cell) + 1);
-    const cMin = Math.max(0, Math.floor((wxMin - lo) / cell) - 1);
-    const cMax = Math.min(N - 1, Math.ceil((wxMax - lo) / cell) + 1);
+    const a = this.ba, bb = this.bb, c = this.bc, d = this.bd;
+    const invDet = 1 / (a * d - bb * c || 1);
+    const ox = this.ox, oy = this.oy, camX = this.cam.x, camY = this.cam.y;
+    const u0 = vx0 - margin - ox, u1 = vx1 + margin - ox;
+    const v0 = vy0 - margin - oy, v1 = vy1 + margin - oy;
+    const x00 = camX + (d * u0 - c * v0) * invDet, y00 = camY + (-bb * u0 + a * v0) * invDet;
+    const x10 = camX + (d * u1 - c * v0) * invDet, y10 = camY + (-bb * u1 + a * v0) * invDet;
+    const x01 = camX + (d * u0 - c * v1) * invDet, y01 = camY + (-bb * u0 + a * v1) * invDet;
+    const x11 = camX + (d * u1 - c * v1) * invDet, y11 = camY + (-bb * u1 + a * v1) * invDet;
+    const wxMin = Math.min(x00, x10, x01, x11);
+    const wxMax = Math.max(x00, x10, x01, x11);
+    const wyMin = Math.min(y00, y10, y01, y11);
+    const wyMax = Math.max(y00, y10, y01, y11);
+    const invCell = 1 / cell;
+    const rMin = Math.max(0, Math.floor((wyMin - lo) * invCell) - 1);
+    const rMax = Math.min(N - 1, Math.ceil((wyMax - lo) * invCell) + 1);
+    const cMin = Math.max(0, Math.floor((wxMin - lo) * invCell) - 1);
+    const cMax = Math.min(N - 1, Math.ceil((wxMax - lo) * invCell) + 1);
     const t = nowMs * 0.00032;
 
     let nVis = 0;
@@ -5991,23 +6150,27 @@ export class BoardRenderer {
     const visY = this.seaVisY;
     const visRad = this.seaVisRad;
     const visBuck = this.seaVisBuck;
-    const invCell = cell * 0.45;
+    const jitterSpan = cell * 0.45;
     const cloudSpan = 1.12;
+    const px0 = this.px0, py0 = this.py0;
+    const open = this.seaFogOpen;
+    const noise = this.seaFogNoise;
+    const baseRadZ = cell * 0.96 * z * cloudSpan;
     for (let r = rMin; r <= rMax; r++) {
       const baseWy = lo + (r + 0.5) * cell;
-      for (let c = cMin; c <= cMax; c++) {
-        const idx = r * N + c;
-        const fog = 1 - this.seaFogOpen[idx];
+      const rowBase = r * N;
+      for (let col = cMin; col <= cMax; col++) {
+        const idx = rowBase + col;
+        const fog = 1 - open[idx];
         if (fog <= 0.08) continue;
-        const h = this.seaFogNoise[idx];
-        const jx = (h - 0.5) * invCell + Math.sin(t + h * 12.56) * 14;
-        const jy = (((h * 7.31) % 1) - 0.5) * invCell + Math.cos(t * 0.8 + h * 9.42) * 9;
-        const wx = lo + (c + 0.5) * cell + jx;
+        const h = noise[idx];
+        const jx = (h - 0.5) * jitterSpan + Math.sin(t + h * 12.56) * 14;
+        const jy = (((h * 7.31) % 1) - 0.5) * jitterSpan + Math.cos(t * 0.8 + h * 9.42) * 9;
+        const wx = lo + (col + 0.5) * cell + jx;
         const wy = baseWy + jy;
-        const sx = this.projX(wx, wy);
-        const sy = this.projY(wx, wy);
-        const rad = cell * 0.96 * (0.92 + h * 0.36) * z;
-        const drawR = rad * cloudSpan;
+        const sx = px0 + a * wx + c * wy;
+        const sy = py0 + bb * wx + d * wy;
+        const drawR = baseRadZ * (0.92 + h * 0.36);
         if (sx + drawR <= vx0 || sx - drawR >= vx1 || sy + drawR <= vy0 || sy - drawR >= vy1) continue;
         if (nVis < 256) {
           visX[nVis] = sx;
@@ -6251,7 +6414,8 @@ export class BoardRenderer {
   }
 
   invalidateWeather(snap = true) {
-    this.wxCacheKey = '';
+    this.wxCacheDate = -1;
+    this.wxConverged = false;
     if (snap) this.wxSnapNext = true;
   }
 
@@ -6316,16 +6480,23 @@ export class BoardRenderer {
 
   private cachedWeather(): ReturnType<typeof todayWeather> | null {
     const g = this.game;
-    const key = `${g.date}|${g.settings.mapId}|${g.settings.seed}`;
-    if (key !== this.wxCacheKey) {
-      this.wxCacheKey = key;
-      this.wxBright = climateOf(g.settings.mapId) === 'sapporo';
-      this.wxNight = g.settings.mapId === 106 || g.settings.mapId === 109;
+    const d = g.date;
+    const m = g.settings.mapId;
+    const s = g.settings.seed;
+    if (d !== this.wxCacheDate || m !== this.wxCacheMap || s !== this.wxCacheSeed) {
+      this.wxCacheDate = d;
+      this.wxCacheMap = m;
+      this.wxCacheSeed = s;
+      this.wxBright = climateOf(m) === 'sapporo';
+      this.wxNight = m === 106 || m === 109;
       this.wxCacheVal = todayWeather(g);
       this.wxTarget = wxLookOf(this.wxCacheVal, this.wxBright, this.wxNight);
       if (this.wxSnapNext) {
         this.wxNow = { ...this.wxTarget };
         this.wxSnapNext = false;
+        this.wxConverged = true;
+      } else {
+        this.wxConverged = false;
       }
       if (this.wxCacheVal) this.wxNextBolt = 0;
     }
@@ -6357,30 +6528,41 @@ export class BoardRenderer {
     if (!this.wxInit) this.initWeatherPools();
     const wx = this.cachedWeather();
     const dt = Math.min(0.08, dtMs / 1000);
-    // Smooth day-to-day easing (~2.2s full transition, matching upstream weather-fx.ts:352)
-    const easeK = 1 - Math.exp(-dt / 0.85);
     const L = this.wxNow;
-    const T = this.wxTarget;
-    for (let i = 0; i < WX_KEYS.length; i++) {
-      const key = WX_KEYS[i];
-      const v = L[key] + (T[key] - L[key]) * easeK;
-      L[key] = Math.abs(v - T[key]) < 1e-4 ? T[key] : v;
+    if (!this.wxConverged) {
+      // Smooth day-to-day easing (~2.2s full transition, matching upstream weather-fx.ts:352)
+      const easeK = 1 - Math.exp(-dt / 0.85);
+      const T = this.wxTarget;
+      let done = true;
+      for (let i = 0; i < WX_KEYS.length; i++) {
+        const key = WX_KEYS[i];
+        const v = L[key] + (T[key] - L[key]) * easeK;
+        if (Math.abs(v - T[key]) < 1e-4) {
+          L[key] = T[key];
+        } else {
+          L[key] = v;
+          done = false;
+        }
+      }
+      this.wxConverged = done;
     }
 
-    // Screen-space camera displacement so falling rain & snow follow map scrolling seamlessly
-    const ref = this.project(1152, 1152);
+    // Screen-space camera displacement (zero-alloc scalar projection!)
+    this.syncBasis();
+    const refX = this.projX(1152, 1152);
+    const refY = this.projY(1152, 1152);
     let mx = 0;
     let my = 0;
     if (Number.isFinite(this.wxCamProjX)) {
-      mx = ref.x - this.wxCamProjX;
-      my = ref.y - this.wxCamProjY;
+      mx = refX - this.wxCamProjX;
+      my = refY - this.wxCamProjY;
       if (Math.abs(mx) > 220 || Math.abs(my) > 220) {
         mx = 0;
         my = 0;
       }
     }
-    this.wxCamProjX = ref.x;
-    this.wxCamProjY = ref.y;
+    this.wxCamProjX = refX;
+    this.wxCamProjY = refY;
 
     let thunderHit = false;
     const wind = wx?.wind ?? 0.35;
@@ -6976,64 +7158,138 @@ export class BoardRenderer {
     draw.rect(mm.x, mm.y, mm.w, mm.h, 0xff0d1c34);
     bank.drawPicInBox(`${this.loadedGroundPrefix || `grounds/${this.art.mapId}`}/preview.jpg`, mm.x, mm.y, mm.w, mm.h, 'stretch');
 
-    // Clamp marks & viewport polygon cleanly inside mm (zero 2-pass stencil clip overhead!)
-    const clampX = (v: number) => Math.max(mm.x + 1, Math.min(mm.x + mm.w - 1, v));
-    const clampY = (v: number) => Math.max(mm.y + 1, Math.min(mm.y + mm.h - 1, v));
-    const toMm = (wx: number, wy: number) => ({
-      x: clampX(mm.x + (wx / ws) * mm.w),
-      y: clampY(mm.y + (wy / ws) * mm.h),
-    });
+    // Zero-alloc batched owned-lot squares & portraits (cuts minimap draws by ~70%!)
+    const mmX = mm.x, mmY = mm.y, mmW = mm.w, mmH = mm.h;
+    const minX = mmX + 1, maxX = mmX + mmW - 1;
+    const minY = mmY + 1, maxY = mmY + mmH - 1;
+    const sxMul = mmW / ws;
+    const syMul = mmH / ws;
+    const players = this.game.players;
+    const mX = this.mmMarkX, mY = this.mmMarkY, mSz = this.mmMarkSz, mCol = this.mmMarkCol;
+    let mN = 0;
 
-    // Owned lands, facilities & companies with upstream crisp white-bordered owner-color squares (minimap.ts:109-131)
-    const drawLotMark = (wx: number, wy: number, owner: number, sz: number) => {
-      const pOwner = this.game!.players[owner - 1];
-      if (!pOwner || pOwner.bankrupt) return;
-      const p = toMm(wx, wy);
-      const half = sz * 0.5;
-      draw.rect(p.x - half - 0.8, p.y - half - 0.8, sz + 1.6, sz + 1.6, argb(225, 255, 255, 255));
-      draw.rect(p.x - half, p.y - half, sz, sz, rgb(CHARACTERS[pOwner.character]?.color ?? 0xffffff, 245));
-    };
-    for (const l of this.game.board.lands) if (l.owner) drawLotMark(l.x, l.y, l.owner, 5);
-    for (const f of this.game.board.facilities) if (f.heldBy || f.owner) drawLotMark(f.x, f.y, f.heldBy || f.owner, 8);
-    for (const co of this.game.board.companies) if (co.controller) drawLotMark(co.x, co.y, co.controller, 8);
-
-    // Camera viewport polygon
-    const c0 = this.unproject(this.viewX, this.viewY);
-    const c1 = this.unproject(this.viewX + this.viewW, this.viewY);
-    const c2 = this.unproject(this.viewX + this.viewW, this.viewY + this.viewH);
-    const c3 = this.unproject(this.viewX, this.viewY + this.viewH);
-    const q = [toMm(c0.x, c0.y), toMm(c1.x, c1.y), toMm(c2.x, c2.y), toMm(c3.x, c3.y)];
-    for (let i = 0; i < 4; i++) {
-      draw.smoothLine(q[i].x, q[i].y, q[(i + 1) & 3].x, q[(i + 1) & 3].y, 1.6, argb(215, 255, 255, 255));
+    const lands = this.game.board.lands;
+    for (let i = 0; i < lands.length && mN < 192; i++) {
+      const l = lands[i];
+      if (!l.owner) continue;
+      const pOwner = players[l.owner - 1];
+      if (!pOwner || pOwner.bankrupt) continue;
+      const px = mmX + l.x * sxMul;
+      const py = mmY + l.y * syMul;
+      mX[mN] = px < minX ? minX : px > maxX ? maxX : px;
+      mY[mN] = py < minY ? minY : py > maxY ? maxY : py;
+      mSz[mN] = 5;
+      mCol[mN] = rgb(CHARACTERS[pOwner.character]?.color ?? 0xffffff, 245);
+      mN++;
+    }
+    const facs = this.game.board.facilities;
+    for (let i = 0; i < facs.length && mN < 192; i++) {
+      const f = facs[i];
+      const own = f.heldBy || f.owner;
+      if (!own) continue;
+      const pOwner = players[own - 1];
+      if (!pOwner || pOwner.bankrupt) continue;
+      const px = mmX + f.x * sxMul;
+      const py = mmY + f.y * syMul;
+      mX[mN] = px < minX ? minX : px > maxX ? maxX : px;
+      mY[mN] = py < minY ? minY : py > maxY ? maxY : py;
+      mSz[mN] = 8;
+      mCol[mN] = rgb(CHARACTERS[pOwner.character]?.color ?? 0xffffff, 245);
+      mN++;
+    }
+    const cos = this.game.board.companies;
+    for (let i = 0; i < cos.length && mN < 192; i++) {
+      const co = cos[i];
+      if (!co.controller) continue;
+      const pOwner = players[co.controller - 1];
+      if (!pOwner || pOwner.bankrupt) continue;
+      const px = mmX + co.x * sxMul;
+      const py = mmY + co.y * syMul;
+      mX[mN] = px < minX ? minX : px > maxX ? maxX : px;
+      mY[mN] = py < minY ? minY : py > maxY ? maxY : py;
+      mSz[mN] = 8;
+      mCol[mN] = rgb(CHARACTERS[pOwner.character]?.color ?? 0xffffff, 245);
+      mN++;
+    }
+    // Pass 1: all white borders + Pass 2: all colored interiors (all merged into 1 single GXM color batch!)
+    const whiteRim = argb(225, 255, 255, 255);
+    for (let i = 0; i < mN; i++) {
+      const s = mSz[i];
+      const h = s * 0.5;
+      draw.rect(mX[i] - h - 0.8, mY[i] - h - 0.8, s + 1.6, s + 1.6, whiteRim);
+    }
+    for (let i = 0; i < mN; i++) {
+      const s = mSz[i];
+      const h = s * 0.5;
+      draw.rect(mX[i] - h, mY[i] - h, s, s, mCol[i]);
     }
 
-    // Upstream minimap.ts:134-158: Real mini circular character portraits + white 30x30 frame on active player!
-    let curPos: { x: number; y: number } | null = null;
-    for (const pl of this.game.players) {
+    // Camera viewport polygon (zero-alloc scalar inverse projection!)
+    this.syncBasis();
+    const ba = this.ba, bb = this.bb, bc = this.bc, bd = this.bd;
+    const invDet = 1 / (ba * bd - bb * bc || 1);
+    const ox = this.ox, oy = this.oy, camX = this.cam.x, camY = this.cam.y;
+    const u0 = this.viewX - ox, u1 = this.viewX + this.viewW - ox;
+    const v0 = this.viewY - oy, v1 = this.viewY + this.viewH - oy;
+    const qx0 = Math.max(minX, Math.min(maxX, mmX + (camX + (bd * u0 - bc * v0) * invDet) * sxMul));
+    const qy0 = Math.max(minY, Math.min(maxY, mmY + (camY + (-bb * u0 + ba * v0) * invDet) * syMul));
+    const qx1 = Math.max(minX, Math.min(maxX, mmX + (camX + (bd * u1 - bc * v0) * invDet) * sxMul));
+    const qy1 = Math.max(minY, Math.min(maxY, mmY + (camY + (-bb * u1 + ba * v0) * invDet) * syMul));
+    const qx2 = Math.max(minX, Math.min(maxX, mmX + (camX + (bd * u1 - bc * v1) * invDet) * sxMul));
+    const qy2 = Math.max(minY, Math.min(maxY, mmY + (camY + (-bb * u1 + ba * v1) * invDet) * syMul));
+    const qx3 = Math.max(minX, Math.min(maxX, mmX + (camX + (bd * u0 - bc * v1) * invDet) * sxMul));
+    const qy3 = Math.max(minY, Math.min(maxY, mmY + (camY + (-bb * u0 + ba * v1) * invDet) * syMul));
+    const vpCol = argb(215, 255, 255, 255);
+    draw.smoothLine(qx0, qy0, qx1, qy1, 1.6, vpCol);
+    draw.smoothLine(qx1, qy1, qx2, qy2, 1.6, vpCol);
+    draw.smoothLine(qx2, qy2, qx3, qy3, 1.6, vpCol);
+    draw.smoothLine(qx3, qy3, qx0, qy0, 1.6, vpCol);
+
+    // Upstream minimap.ts:134-158: Batched mini circular character portraits (16 -> 4 GXM draws!)
+    const pX = this.mmPlX, pY = this.mmPlY, pR = this.mmPlR, pCh = this.mmPlChar, pCol = this.mmPlCol;
+    let pN = 0;
+    let curX = NaN, curY = NaN;
+    for (let i = 0; i < players.length && pN < 8; i++) {
+      const pl = players[i];
       if (pl.bankrupt || !pl.placed || pl.vanish) continue;
       const ac = this.actors.get(pl.id);
-      let wx: number;
-      let wy: number;
+      let wx: number, wy: number;
       if (ac?.visible) {
         const w = this.atActor(ac);
-        wx = w.x;
-        wy = w.y;
+        wx = w.x; wy = w.y;
       } else if (pl.id === this.current && pl.node) {
         const n = nodeById(this.game.board, pl.node);
         if (!n) continue;
-        wx = n.x;
-        wy = n.y;
+        wx = n.x; wy = n.y;
       } else {
         continue;
       }
-      const p = toMm(wx, wy);
-      const col = rgb(CHARACTERS[pl.character]?.color ?? 0xffffff, 255);
-      draw.circlePortrait(pl.character, p.x, p.y, pl.id === this.current ? 10 : 8, col, 0xffffffff);
-      if (pl.id === this.current) curPos = p;
+      const rx = mmX + wx * sxMul;
+      const ry = mmY + wy * syMul;
+      const cx = rx < minX ? minX : rx > maxX ? maxX : rx;
+      const cy = ry < minY ? minY : ry > maxY ? maxY : ry;
+      pX[pN] = (cx + 0.5) | 0;
+      pY[pN] = (cy + 0.5) | 0;
+      pR[pN] = pl.id === this.current ? 10 : 8;
+      pCh[pN] = pl.character;
+      pCol[pN] = rgb(CHARACTERS[pl.character]?.color ?? 0xffffff, 255);
+      if (pl.id === this.current) { curX = cx; curY = cy; }
+      pN++;
     }
-    if (curPos) {
-      const fx = Math.max(mm.x + 1, Math.min(mm.x + mm.w - 31, Math.round(curPos.x - 15)));
-      const fy = Math.max(mm.y + 1, Math.min(mm.y + mm.h - 31, Math.round(curPos.y - 15)));
+    if (pN > 0) {
+      const shCol = argb(76, 0, 0, 0);
+      for (let i = 0; i < pN; i++) draw.circle(pX[i], pY[i] + 1.2, pR[i] + 1.0, shCol);
+      for (let i = 0; i < pN; i++) draw.circle(pX[i], pY[i], pR[i], pCol[i]);
+      for (let i = 0; i < pN; i++) {
+        const r = pR[i];
+        const innerR = Math.max(4, r - (r >= 10 ? 1.8 : 1.3));
+        draw.circle(pX[i], pY[i], innerR, 0xffffffff);
+      }
+      for (let i = 0; i < pN; i++) draw.circlePortraitFace(pCh[i], pX[i], pY[i], pR[i]);
+    }
+    if (!Number.isNaN(curX)) {
+      const fx = Math.max(mmX + 1, Math.min(mmX + mmW - 31, Math.round(curX - 15)));
+      const fy = Math.max(mmY + 1, Math.min(mmY + mmH - 31, Math.round(curY - 15)));
       draw.outlineRect(fx, fy, 30, 30, 1.4, 0xffffffff);
     }
 
