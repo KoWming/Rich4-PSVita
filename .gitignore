@@ -1,0 +1,35 @@
+# Upstream source (kept locally; fetched automatically during CI from iam567/rich4-renew-app)
+upstream/
+
+# Build outputs & compiled native tools
+port/build-*/
+port/tools/r4_pack_bc
+
+# Generated large binary assets & QuickJS bundles (built in CI / offline pipeline)
+port/assets/rich4.pak
+port/assets/font_atlas.bin
+port/assets/rich4_bundle.js
+port/assets/rich4_bundle.qbc
+
+# Local desktop runtime saves & bytecode cache
+rich4_data/
+port/rich4_data/
+
+# Packaged VPK outputs & temporary artifacts
+*.vpk
+*.vpk.sha256
+*.ppm
+*.tmp
+*.bak
+.asset_cache/
+
+# Dependencies & caches
+node_modules/
+**/__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+desktop.ini

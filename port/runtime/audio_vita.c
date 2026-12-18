@@ -1,0 +1,1165 @@
+/*
+ * PS Vita audio backend: one sceAudioOut port (44.1 kHz, stereo, 16-bit) fed by a mixer thread.
+ *
+ * The game plays 25 Ogg effects and 7 MP3 tracks. Effects are decoded once with stb_vorbis and
+ * kept as 16-bit PCM (the whole set is a few MB); music is streamed because a decoded track would
+ * be 10-20 MB.
+ *
+ * Two real-hardware reports shaped this file:
+ *
+ *  - "background music is silent": the shim passed a Phaser volume (0..1) as if it were 0..255, so
+ *    the gain rounded to 0. The volume scale is now documented per entry point and every path
+ *    clamps explicitly.
+ *  - "the music buzzes / hums on the device" while the emulator sounded fine. The mixer was
+ *    correct (a captured grain stream is bit-identical to an offline resample), but every 8192
+ *    frames of output it decoded a whole 186 ms chunk inside one 11.6 ms grain, so the audio thread
+ *    overran its deadline about five times a second. On a 3 GHz host that burst is 0.1 ms; on a
+ *    444 MHz A9 it is several milliseconds, and the port repeats or gaps the buffer, which is heard
+ *    as a buzz. Decoding is now bounded per grain (a small ring is topped up every grain), the
+ *    thread runs above the frame loop instead of below it, and grain overruns are counted so a
+ *    device log can prove the fix.
+ *
+ * The device also has no hardware integer divider, so the mixer is integer-only from end to end:
+ * positions are 12.12 fixed point and the final gain is a shift, not a division by 255.
+ */
+#include "rf3_audio.h"
+#include "r4_pak.h"
+
+#include <psp2/audioout.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/rtc.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "minimp3_ex.h"
+
+/* Declared here instead of including stb_vorbis.c: the two decoders define helpers with the same
+ * names (get_bits), so each lives in its own translation unit. */
+extern int stb_vorbis_decode_memory(const unsigned char *mem, int len, int *channels,
+                                    int *sample_rate, short **output);
+
+#define SAMPLE_RATE 44100 /* real hardware accepts 44.1k; the emulator only allows 48k */
+#define OUT_RATE_ALT 48000
+#define CHANNELS 2
+#define GRAIN 512 /* frames per sceAudioOutOutput call (~11.6 ms at 44.1k) */
+#define MAX_VOICES 16
+#define MAX_KEYS 512
+#define SFX_PCM_BUDGET (16u * 1024u * 1024u) /* 16 MiB LRU cap for decoded stereo SFX PCM */
+#define SFX_DEFER_FREE_MAX 32
+
+/* 12.12 fixed point: 32767 * 4096 still fits an int, so a lerp never needs 64-bit maths and the
+ * Cortex-A9 (which has no integer divider) never sees a divide in the sample loop. */
+#define FIXBITS 12
+#define FIXONE (1 << FIXBITS)
+
+/* Music ring: about 93 ms of audio held at a time, topped up a little every grain. */
+#define MUSIC_CHUNK 4096
+#define MUSIC_LOW 1024
+#define MUSIC_STEP 512
+
+typedef struct {
+	char key[64];
+	char path[192];
+	short *pcm; /* decoded interleaved stereo at the source rate, owned */
+	int frames;
+	unsigned step; /* source frames per output frame, 12.12 */
+	int failed;
+	uint32_t last_used;
+	size_t pcm_bytes;
+} sfx_t;
+
+typedef struct {
+	short *pcm;
+	int free_after_grain;
+} sfx_defer_t;
+
+typedef struct {
+	int sfx;       /* index into g_sfx, -1 = free */
+	unsigned pos;  /* 12.12 frame position */
+	int loop;
+	int volume;    /* 0..255 */
+} voice_t;
+
+static sfx_t g_sfx[MAX_KEYS];
+static int g_sfx_count;
+static uint32_t g_sfx_use_seq;
+static size_t g_sfx_pcm_bytes;
+static sfx_defer_t g_sfx_defer[SFX_DEFER_FREE_MAX];
+static int g_sfx_defer_n;
+static voice_t g_voices[MAX_VOICES];
+
+static mp3dec_ex_t g_music;
+static uint8_t *g_music_buf = NULL;
+static size_t g_music_buf_len = 0;
+static char g_music_cur_path[256] = "";
+static char g_music_saved_path[256] = "";
+static uint64_t g_music_saved_sample = 0;
+static int g_music_has_saved = 0;
+
+/* Double-buffered single speech channel for 1,374 character voices */
+typedef struct {
+	short *pcm;
+	int frames;
+	unsigned step;
+	unsigned pos;
+	int volume;
+} speech_slot_t;
+static speech_slot_t g_speech[2];
+static volatile int g_speech_active = -1; /* -1 = silent, 0 or 1 = active slot */
+static volatile int g_speech_ack = -1;    /* slot observed by mixer thread */
+static int g_speech_next = 0;
+static int g_music_open;
+static int g_music_volume = 180;
+static int g_music_count;
+static int g_music_dbg;
+
+static int g_port = -1;
+static SceUID g_thread = -1;
+static SceUID g_dec_thread = -1;
+static SceUID g_dec_sema = -1;
+static volatile int g_running;
+
+/* Dedicated background OGG decode queue (prevents 20-55ms main-thread frame freezes on 444MHz A9!) */
+#define SFX_Q_CAP 32
+typedef struct {
+	int sfx_id;
+	int loop;
+	int volume;
+} sfx_req_t;
+static SceKernelLwMutexWork g_dec_mtx;
+static SceKernelLwMutexWork g_voice_mtx;
+static int g_mtx_ready = 0;
+static inline void lock_dec(void) { if (g_mtx_ready) sceKernelLockLwMutex(&g_dec_mtx, 1, NULL); }
+static inline void unlock_dec(void) { if (g_mtx_ready) sceKernelUnlockLwMutex(&g_dec_mtx, 1); }
+static inline void lock_voice(void) { if (g_mtx_ready) sceKernelLockLwMutex(&g_voice_mtx, 1, NULL); }
+static inline void unlock_voice(void) { if (g_mtx_ready) sceKernelUnlockLwMutex(&g_voice_mtx, 1); }
+static sfx_req_t g_sfx_q[SFX_Q_CAP];
+static int g_sfx_q_head = 0, g_sfx_q_tail = 0;
+static char g_sp_req_path[256] = "";
+static int g_sp_req_vol = 220;
+static uint32_t g_sp_req_seq = 0;
+static uint32_t g_sp_done_seq = 0;
+static volatile int g_play_count;
+static volatile int g_peak; /* loudest sample since the last query, proves the mixer is live */
+static int g_out_rate = SAMPLE_RATE;
+static unsigned g_sfx_step = FIXONE; /* 44100 -> out rate, 12.12 */
+
+/* Two grains so a driver that is still copying the previous one can never see it rewritten. */
+static short g_mix[2][GRAIN * 2];
+static int g_mix_idx;
+
+/* Grain health, logged every couple of seconds and exposed in the frame log. */
+static volatile int g_grain_count;
+static volatile int g_grain_late;   /* grain took longer than one grain period */
+static volatile int g_out_errors;   /* sceAudioOutOutput returned an error */
+static volatile unsigned g_grain_max_us;
+static const char *g_last_out_error;
+
+static unsigned rate_to_step(int src_rate, int out_rate)
+{
+	if (src_rate <= 0 || out_rate <= 0)
+		return FIXONE;
+	/* Round to nearest so 22050 -> 44100 is exactly 2048 (ratio 0.5, no drift). */
+	unsigned long long v = ((unsigned long long)src_rate << FIXBITS) + (unsigned)out_rate / 2;
+	return (unsigned)(v / (unsigned long long)out_rate);
+}
+
+static int16_t *decode_ogg(const char *path, int *frames_out, unsigned *step_out)
+{
+	size_t raw_len = 0;
+	unsigned char *raw = (unsigned char *)r4_pak_read(path, &raw_len);
+	if (!raw || raw_len == 0) {
+		free(raw);
+		return NULL;
+	}
+	int channels = 0, rate = 0;
+	short *out = NULL;
+	int frames = stb_vorbis_decode_memory(raw, (int)raw_len, &channels, &rate, &out);
+	free(raw);
+	if (frames <= 0 || !out) {
+		if (out)
+			free(out);
+		return NULL;
+	}
+	if (channels <= 0)
+		channels = 1;
+	/* Convert to interleaved stereo. The source rate is kept and resampled by the voice's own
+	 * step, because the effects are a mix of 44.1 kHz stereo, 44.1 kHz mono and 22.05 kHz mono —
+	 * treating every file as 44.1 kHz stereo played the 22.05 kHz ones at double speed. */
+	short *stereo = malloc((size_t)frames * 2 * sizeof(short));
+	if (!stereo) {
+		free(out);
+		return NULL;
+	}
+	for (int i = 0; i < frames; i++) {
+		short l = out[i * channels];
+		short r = channels > 1 ? out[(i * channels) + 1] : l;
+		stereo[i * 2] = l;
+		stereo[i * 2 + 1] = r;
+	}
+	free(out);
+	*frames_out = frames;
+	*step_out = rate_to_step(rate, g_out_rate);
+	return (int16_t *)stereo;
+}
+
+static void sfx_drain_deferred_frees(int force_all)
+{
+	int cur_grain = __atomic_load_n(&g_grain_count, __ATOMIC_ACQUIRE);
+	int keep = 0;
+	for (int i = 0; i < g_sfx_defer_n; i++) {
+		if (force_all || (cur_grain - g_sfx_defer[i].free_after_grain) >= 2) {
+			free(g_sfx_defer[i].pcm);
+		} else {
+			g_sfx_defer[keep++] = g_sfx_defer[i];
+		}
+	}
+	g_sfx_defer_n = keep;
+}
+
+static void sfx_evict_lru_if_needed(int keep_id)
+{
+	sfx_drain_deferred_frees(0);
+	while (g_sfx_pcm_bytes > SFX_PCM_BUDGET && g_sfx_defer_n < SFX_DEFER_FREE_MAX) {
+		lock_voice();
+		int cand = -1;
+		uint32_t best_seq = 0xffffffffu;
+		for (int i = 0; i < g_sfx_count; i++) {
+			if (i == keep_id) continue;
+			if (!__atomic_load_n(&g_sfx[i].pcm, __ATOMIC_ACQUIRE)) continue;
+			int active = 0;
+			for (int v = 0; v < MAX_VOICES; v++) {
+				if (__atomic_load_n(&g_voices[v].sfx, __ATOMIC_ACQUIRE) == i) {
+					active = 1;
+					break;
+				}
+			}
+			if (active) continue;
+			uint32_t lu = __atomic_load_n(&g_sfx[i].last_used, __ATOMIC_RELAXED);
+			if (cand < 0 || lu < best_seq) {
+				best_seq = lu;
+				cand = i;
+			}
+		}
+		short *old_pcm = NULL;
+		if (cand >= 0) {
+			old_pcm = __atomic_load_n(&g_sfx[cand].pcm, __ATOMIC_ACQUIRE);
+			__atomic_store_n(&g_sfx[cand].pcm, NULL, __ATOMIC_RELEASE);
+			g_sfx[cand].frames = 0;
+			if (g_sfx_pcm_bytes >= g_sfx[cand].pcm_bytes)
+				g_sfx_pcm_bytes -= g_sfx[cand].pcm_bytes;
+			else
+				g_sfx_pcm_bytes = 0;
+			g_sfx[cand].pcm_bytes = 0;
+		}
+		unlock_voice();
+		if (!old_pcm) break;
+		g_sfx_defer[g_sfx_defer_n].pcm = old_pcm;
+		g_sfx_defer[g_sfx_defer_n].free_after_grain = __atomic_load_n(&g_grain_count, __ATOMIC_ACQUIRE);
+		g_sfx_defer_n++;
+	}
+}
+
+void rf3_audio_register(const char *key, const char *path)
+{
+	if (!key || !path)
+		return;
+	for (int i = 0; i < g_sfx_count; i++) {
+		if (!strcmp(g_sfx[i].key, key)) {
+			if (strcmp(g_sfx[i].path, path) != 0)
+				snprintf(g_sfx[i].path, sizeof g_sfx[i].path, "%s", path);
+			return;
+		}
+	}
+	if (g_sfx_count >= MAX_KEYS)
+		return;
+	snprintf(g_sfx[g_sfx_count].key, sizeof g_sfx[g_sfx_count].key, "%s", key);
+	snprintf(g_sfx[g_sfx_count].path, sizeof g_sfx[g_sfx_count].path, "%s", path);
+	g_sfx[g_sfx_count].pcm = NULL;
+	g_sfx[g_sfx_count].frames = 0;
+	g_sfx[g_sfx_count].step = g_sfx_step;
+	g_sfx[g_sfx_count].failed = 0;
+	g_sfx[g_sfx_count].last_used = 0;
+	g_sfx[g_sfx_count].pcm_bytes = 0;
+	g_sfx_count++;
+}
+
+static sfx_t *find_sfx(const char *key)
+{
+	for (int i = 0; i < g_sfx_count; i++)
+		if (!strcmp(g_sfx[i].key, key))
+			return &g_sfx[i];
+	return NULL;
+}
+
+static int start_sfx_voice(int sfx_id, int loop, int volume)
+{
+	int vol = volume < 0 ? 180 : (volume > 255 ? 255 : volume);
+	int res = 0;
+	lock_voice();
+	/* DirectSound slot semantics (rich4_sound_effect.asm): playing an already-active effect restarts it. */
+	for (int i = 0; i < MAX_VOICES; i++) {
+		if (__atomic_load_n(&g_voices[i].sfx, __ATOMIC_ACQUIRE) == sfx_id) {
+			__atomic_store_n(&g_voices[i].sfx, -1, __ATOMIC_RELEASE);
+			g_voices[i].pos = 0;
+			g_voices[i].loop = loop;
+			g_voices[i].volume = vol;
+			__atomic_store_n(&g_voices[i].sfx, sfx_id, __ATOMIC_RELEASE);
+			g_play_count++;
+			res = i + 1;
+			break;
+		}
+	}
+	if (!res) {
+		for (int i = 0; i < MAX_VOICES; i++) {
+			if (__atomic_load_n(&g_voices[i].sfx, __ATOMIC_ACQUIRE) < 0) {
+				g_voices[i].pos = 0;
+				g_voices[i].loop = loop;
+				g_voices[i].volume = vol;
+				__atomic_store_n(&g_voices[i].sfx, sfx_id, __ATOMIC_RELEASE);
+				g_play_count++;
+				res = i + 1;
+				break;
+			}
+		}
+	}
+	unlock_voice();
+	return res;
+}
+
+/* volume and key are the mixer's native units: 0..255. Non-blocking: first-time OGG decode runs off-thread! */
+int rf3_audio_play(const char *key, int loop, int volume)
+{
+	sfx_t *s = find_sfx(key);
+	if (!s) {
+		rf3_audio_log("sound: no route registered for '%s'", key ? key : "");
+		return 0;
+	}
+	int sfx_id = (int)(s - g_sfx);
+	__atomic_store_n(&s->last_used, ++g_sfx_use_seq, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&s->pcm, __ATOMIC_ACQUIRE))
+		return start_sfx_voice(sfx_id, loop, volume);
+	if (__atomic_load_n(&s->failed, __ATOMIC_ACQUIRE))
+		return 0;
+	/* Offload first-time OGG decode to background worker thread so the 60fps render loop NEVER stalls! */
+	if (g_dec_sema >= 0 && __atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+		lock_dec();
+		int next = (g_sfx_q_tail + 1) % SFX_Q_CAP;
+		if (next != g_sfx_q_head) {
+			g_sfx_q[g_sfx_q_tail].sfx_id = sfx_id;
+			g_sfx_q[g_sfx_q_tail].loop = loop;
+			g_sfx_q[g_sfx_q_tail].volume = volume;
+			g_sfx_q_tail = next;
+		}
+		unlock_dec();
+		sceKernelSignalSema(g_dec_sema, 1);
+		return 1;
+	}
+	/* Fallback if worker thread is not running */
+	int frames = 0;
+	unsigned step = g_sfx_step;
+	int16_t *pcm = decode_ogg(s->path, &frames, &step);
+	if (!pcm) {
+		__atomic_store_n(&s->failed, 1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	s->frames = frames;
+	s->step = step;
+	s->pcm_bytes = (size_t)frames * 2u * sizeof(short);
+	g_sfx_pcm_bytes += s->pcm_bytes;
+	__atomic_store_n(&s->pcm, pcm, __ATOMIC_RELEASE);
+	sfx_evict_lru_if_needed(sfx_id);
+	return start_sfx_voice(sfx_id, loop, volume);
+}
+
+void rf3_audio_stop(const char *key)
+{
+	sfx_t *s = find_sfx(key);
+	if (!s)
+		return;
+	int idx = (int)(s - g_sfx);
+	for (int i = 0; i < MAX_VOICES; i++)
+		if (__atomic_load_n(&g_voices[i].sfx, __ATOMIC_ACQUIRE) == idx)
+			__atomic_store_n(&g_voices[i].sfx, -1, __ATOMIC_RELEASE);
+}
+
+void rf3_audio_stop_all(void)
+{
+	for (int i = 0; i < MAX_VOICES; i++)
+		__atomic_store_n(&g_voices[i].sfx, -1, __ATOMIC_RELEASE);
+}
+
+/* The decoder is not thread-safe and opening a 200 KB track takes milliseconds, so the frame
+ * loop only posts a request: the audio thread applies it at the start of a grain. States are
+ * IDLE (nothing pending), REQUEST (posted, not yet taken) and APPLYING (the thread owns the
+ * decoder). The poster waits for IDLE before rewriting the path, so the copy cannot tear. */
+enum { MUSIC_IDLE = 0, MUSIC_REQUEST = 1, MUSIC_APPLYING = 2 };
+enum { MUSIC_CMD_PLAY = 0, MUSIC_CMD_PUSH = 1, MUSIC_CMD_POP = 2 };
+static volatile int g_music_req;
+static volatile int g_music_req_cmd;
+static char g_music_req_path[256];
+static int g_music_req_vol;
+
+/* Chunk state: written only by the audio thread (music_fill/next_frame), reset on open.
+ *
+ * The seven tracks are 22.05 kHz MONO mp3s (checked with mp3dec_ex: hz=22050 channels=1), while
+ * the device port runs at 44.1 or 48 kHz stereo. Two bugs came from assuming otherwise:
+ *   - treating the decoder output as interleaved stereo pairs halved the frame count and played
+ *     two consecutive mono samples as L/R, i.e. roughly double speed;
+ *   - stretching by 44100/out_rate instead of the track's own rate transposed the music.
+ * The decoder output is converted explicitly by channel count into a stereo chunk, and the
+ * per-track step comes from mp3dec's own header. */
+static short g_music_raw[MUSIC_CHUNK * 2];  /* decoder output at info.channels */
+static short g_music_chunk[MUSIC_CHUNK * 2]; /* resampled interleaved stereo */
+static int g_music_frames;                  /* frames in g_music_chunk */
+static unsigned g_music_pos;                /* 12.12 play position inside the chunk */
+static unsigned g_music_step = FIXONE;      /* source frames per output frame for this track */
+
+/* Appends at most max_frames decoded frames. Bounded on purpose: the audio thread calls this once
+ * per grain, so the work per grain is a few hundred samples instead of a whole 8192-frame chunk. */
+static int music_fill(int max_frames)
+{
+	if (!g_music_open || max_frames <= 0)
+		return 0;
+	/* Compact once past the half-way mark so the append always has a tail of room. */
+	if (g_music_pos > (unsigned)((MUSIC_CHUNK / 2) << FIXBITS)) {
+		int i0 = (int)(g_music_pos >> FIXBITS);
+		int keep = g_music_frames - i0;
+		if (keep < 0)
+			keep = 0;
+		if (keep > 0)
+			memmove(g_music_chunk, g_music_chunk + i0 * 2, (size_t)keep * 2 * sizeof(short));
+		g_music_frames = keep;
+		g_music_pos = (unsigned)((int)g_music_pos - (i0 << FIXBITS));
+	}
+	int room = MUSIC_CHUNK - g_music_frames;
+	if (room <= 0)
+		return 0;
+	int want_frames = room < max_frames ? room : max_frames;
+	if (want_frames > MUSIC_CHUNK)
+		want_frames = MUSIC_CHUNK;
+	int ch = g_music.info.channels > 0 ? g_music.info.channels : 2;
+	if (ch > 2)
+		ch = 2;
+	size_t want = (size_t)want_frames * (size_t)ch;
+	size_t got = 0;
+	int rewound = 0;
+	while (got < want) {
+		/* A single read may legitimately return fewer samples than asked for. */
+		size_t r = mp3dec_ex_read(&g_music, g_music_raw + got, want - got);
+		if (r == 0) {
+			if (rewound)
+				break;
+			if (mp3dec_ex_seek(&g_music, 0) != 0)
+				break;
+			rewound = 1;
+			continue;
+		}
+		got += r;
+	}
+	int frames = (int)(got / (size_t)ch);
+	for (int i = 0; i < frames; i++) {
+		short l = g_music_raw[i * ch];
+		short r = ch > 1 ? g_music_raw[(i * ch) + 1] : l;
+		g_music_chunk[(g_music_frames + i) * 2] = l;
+		g_music_chunk[((g_music_frames + i) * 2) + 1] = r;
+	}
+	g_music_frames += frames;
+	return frames;
+}
+
+static int music_open_now(const char *path, int volume, uint64_t seek_sample)
+{
+	if (g_music_open) {
+		mp3dec_ex_close(&g_music);
+		g_music_open = 0;
+	}
+	free(g_music_buf);
+	g_music_buf = NULL;
+	g_music_buf_len = 0;
+	g_music_cur_path[0] = '\0';
+	g_music_frames = 0;
+	g_music_pos = 0;
+	if (!path || !path[0])
+		return 0;
+	size_t flen = 0;
+	uint8_t *fbuf = (uint8_t *)r4_pak_read(path, &flen);
+	if (!fbuf || flen == 0) {
+		free(fbuf);
+		rf3_audio_log("music: cannot read %s", path);
+		return 0;
+	}
+	if (mp3dec_ex_open_buf(&g_music, fbuf, flen, MP3D_DO_NOT_SCAN) != 0) {
+		free(fbuf);
+		rf3_audio_log("music: cannot decode %s", path);
+		return 0;
+	}
+	g_music_buf = fbuf;
+	g_music_buf_len = flen;
+	snprintf(g_music_cur_path, sizeof g_music_cur_path, "%s", path);
+	if (seek_sample > 0)
+		(void)mp3dec_ex_seek(&g_music, seek_sample);
+	g_music_open = 1;
+	g_music_count++;
+	g_music_step = rate_to_step(g_music.info.hz, g_out_rate);
+	/* The caller always states the volume now (0..255, 0 = muted). The old "only assign when
+	 * > 0" rule kept a stale gain and made a bad 0..1 caller silently stay quiet. */
+	__atomic_store_n(&g_music_volume, volume < 0 ? 0 : (volume > 255 ? 255 : volume), __ATOMIC_RELEASE);
+	g_music_dbg = 0;
+	/* Prefill only the low-water mark: a track change then costs one bounded fill instead of a
+	 * full chunk, and the steady-state top-up keeps the ring above MUSIC_LOW anyway. */
+	music_fill(MUSIC_LOW);
+	g_grain_max_us = 0; /* report steady-state grains, not the open burst */
+	rf3_audio_log("music: open '%s' samples=%lu rate=%d ch=%d vol=%d step=%.3f", path,
+	              (unsigned long)g_music.samples, g_music.info.hz, g_music.info.channels,
+	              g_music_volume, (double)g_music_step / (double)FIXONE);
+	if (g_music_dbg < 1) {
+		int pk = 0;
+		for (int i = 0; i < g_music_frames * 2; i++) {
+			int a = g_music_chunk[i] < 0 ? -g_music_chunk[i] : g_music_chunk[i];
+			if (a > pk)
+				pk = a;
+		}
+		rf3_audio_log("music: chunk frames=%d peak=%d", g_music_frames, pk);
+		g_music_dbg++;
+	}
+	return 1;
+}
+
+static void music_apply_request(void)
+{
+	if (__atomic_load_n(&g_music_req, __ATOMIC_ACQUIRE) != MUSIC_REQUEST)
+		return;
+	__atomic_store_n(&g_music_req, MUSIC_APPLYING, __ATOMIC_RELAXED);
+	int cmd = g_music_req_cmd;
+	if (cmd == MUSIC_CMD_PUSH) {
+		if (g_music_open && g_music_cur_path[0] && !g_music_has_saved) {
+			snprintf(g_music_saved_path, sizeof g_music_saved_path, "%s", g_music_cur_path);
+			g_music_saved_sample = g_music.cur_sample;
+			g_music_has_saved = 1;
+		}
+		music_open_now(g_music_req_path, g_music_req_vol, 0);
+	} else if (cmd == MUSIC_CMD_POP) {
+		if (g_music_has_saved && g_music_saved_path[0]) {
+			char sp[256];
+			snprintf(sp, sizeof sp, "%s", g_music_saved_path);
+			uint64_t ss = g_music_saved_sample;
+			g_music_has_saved = 0;
+			g_music_saved_path[0] = '\0';
+			music_open_now(sp, g_music_req_vol, ss);
+		}
+	} else {
+		g_music_has_saved = 0;
+		music_open_now(g_music_req_path, g_music_req_vol, 0);
+	}
+	__atomic_store_n(&g_music_req, MUSIC_IDLE, __ATOMIC_RELEASE);
+}
+
+static void music_post_cmd(int cmd, const char *path, int volume)
+{
+	if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+		music_open_now(path, volume, 0);
+		return;
+	}
+	int waited_ms = 0;
+	while (__atomic_load_n(&g_music_req, __ATOMIC_ACQUIRE) != MUSIC_IDLE) {
+		if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) || waited_ms >= 200)
+			return;
+		sceKernelDelayThread(1000);
+		waited_ms++;
+	}
+	g_music_req_cmd = cmd;
+	snprintf(g_music_req_path, sizeof g_music_req_path, "%s", path ? path : "");
+	g_music_req_vol = volume;
+	__atomic_store_n(&g_music_req, MUSIC_REQUEST, __ATOMIC_RELEASE);
+}
+
+int rf3_audio_music_play(const char *path, int volume)
+{
+	if (!path)
+		return 0;
+	music_post_cmd(MUSIC_CMD_PLAY, path, volume);
+	return 1;
+}
+
+int rf3_audio_music_push(const char *path, int volume)
+{
+	if (!path)
+		return 0;
+	music_post_cmd(MUSIC_CMD_PUSH, path, volume);
+	return 1;
+}
+
+int rf3_audio_music_pop(int volume)
+{
+	music_post_cmd(MUSIC_CMD_POP, "", volume);
+	return 1;
+}
+
+void rf3_audio_music_stop(void) { music_post_cmd(MUSIC_CMD_PLAY, NULL, 0); }
+
+void rf3_audio_speech_stop(void)
+{
+	__atomic_store_n(&g_speech_active, -1, __ATOMIC_RELEASE);
+	lock_dec();
+	g_sp_req_path[0] = '\0';
+	g_sp_req_seq++;
+	unlock_dec();
+}
+
+int rf3_audio_speech_play(const char *path, int volume)
+{
+	if (!path || !path[0])
+		return 0;
+	__atomic_store_n(&g_speech_active, -1, __ATOMIC_RELEASE);
+	/* Queue async speech OGG decode on rf3_audio_dec (returns in <10us, zero frame drop!). */
+	if (g_dec_sema >= 0 && __atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+		lock_dec();
+		snprintf(g_sp_req_path, sizeof g_sp_req_path, "%s", path);
+		g_sp_req_vol = volume < 0 ? 0 : (volume > 255 ? 255 : volume);
+		g_sp_req_seq++;
+		unlock_dec();
+		sceKernelSignalSema(g_dec_sema, 1);
+		return 1;
+	}
+	return 0;
+}
+
+static int audio_dec_thread(unsigned int argc, void *argv)
+{
+	(void)argc;
+	(void)argv;
+	while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+		SceUInt timeout = 250000; /* 250ms periodic wakeup to observe shutdown */
+		int wrc = sceKernelWaitSema(g_dec_sema, 1, &timeout);
+		if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+			break;
+		if (wrc < 0 && (uint32_t)wrc != 0x80028005u) {
+			/* Never busy-spin 100% CPU if kernel/emulator rejects WaitSema! */
+			sceKernelDelayThread(16000);
+			continue;
+		}
+
+		/* Drain all queued speech & lazy SFX decode requests */
+		for (;;) {
+			if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+				break;
+			char sp_path[256] = "";
+			int sp_vol = 220;
+			uint32_t sp_seq = 0;
+			int have_sp = 0;
+			sfx_req_t sreq = { -1, 0, 180 };
+			int have_sfx = 0;
+
+			lock_dec();
+			if (g_sp_req_seq != g_sp_done_seq) {
+				snprintf(sp_path, sizeof sp_path, "%s", g_sp_req_path);
+				sp_vol = g_sp_req_vol;
+				sp_seq = g_sp_req_seq;
+				g_sp_done_seq = sp_seq;
+				have_sp = 1;
+			} else if (g_sfx_q_head != g_sfx_q_tail) {
+				sreq = g_sfx_q[g_sfx_q_head];
+				g_sfx_q_head = (g_sfx_q_head + 1) % SFX_Q_CAP;
+				have_sfx = 1;
+			}
+			unlock_dec();
+
+			if (!have_sp && !have_sfx)
+				break;
+
+			if (have_sp && sp_path[0]) {
+				int frames = 0;
+				unsigned step = g_sfx_step;
+				int16_t *pcm = decode_ogg(sp_path, &frames, &step);
+				if (pcm && frames >= 2) {
+					lock_dec();
+					int stale = (g_sp_req_seq != sp_seq) || !__atomic_load_n(&g_running, __ATOMIC_ACQUIRE);
+					unlock_dec();
+					if (stale) {
+						free(pcm);
+					} else {
+						int slot = g_speech_next & 1;
+						g_speech_next ^= 1;
+						int waited = 0;
+						while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) &&
+						       __atomic_load_n(&g_speech_ack, __ATOMIC_ACQUIRE) == slot && waited < 40) {
+							sceKernelDelayThread(1000);
+							waited++;
+						}
+						free(g_speech[slot].pcm);
+						g_speech[slot].pcm = pcm;
+						g_speech[slot].frames = frames;
+						g_speech[slot].step = step;
+						g_speech[slot].pos = 0;
+						g_speech[slot].volume = sp_vol;
+						__atomic_store_n(&g_speech_active, slot, __ATOMIC_RELEASE);
+						g_play_count++;
+					}
+				} else {
+					free(pcm);
+				}
+			} else if (have_sfx && sreq.sfx_id >= 0 && sreq.sfx_id < g_sfx_count) {
+				sfx_t *s = &g_sfx[sreq.sfx_id];
+				if (!__atomic_load_n(&s->pcm, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s->failed, __ATOMIC_ACQUIRE)) {
+					int frames = 0;
+					unsigned step = g_sfx_step;
+					int16_t *pcm = decode_ogg(s->path, &frames, &step);
+					if (pcm && frames >= 2) {
+						s->frames = frames;
+						s->step = step;
+						s->pcm_bytes = (size_t)frames * 2u * sizeof(short);
+						g_sfx_pcm_bytes += s->pcm_bytes;
+						__atomic_store_n(&s->pcm, pcm, __ATOMIC_RELEASE);
+						sfx_evict_lru_if_needed(sreq.sfx_id);
+					} else {
+						free(pcm);
+						__atomic_store_n(&s->failed, 1, __ATOMIC_RELEASE);
+					}
+				}
+				if (__atomic_load_n(&s->pcm, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+					start_sfx_voice(sreq.sfx_id, sreq.loop, sreq.volume);
+				}
+			}
+		}
+	}
+	return sceKernelExitDeleteThread(0);
+}
+
+void rf3_audio_music_set_volume(int volume)
+{
+	__atomic_store_n(&g_music_volume, volume < 0 ? 0 : (volume > 255 ? 255 : volume), __ATOMIC_RELEASE);
+}
+
+/* --- Procedural Weather Ambience (100% integer-only DSP, zero divides on Cortex-A9) --- */
+static int g_wx_rain_target = 0;
+static int g_wx_wind_target = 0;
+static int g_wx_thunder_req = 0;
+static int g_wx_rain_cur = 0;
+static int g_wx_wind_cur = 0;
+static uint32_t g_wx_rng_l = 0x2468ace1u;
+static uint32_t g_wx_rng_r = 0x9e3779b9u;
+static int g_wx_rlp_l = 0, g_wx_rlp_r = 0;
+static int g_wx_rdc_l = 0, g_wx_rdc_r = 0;
+static int g_wx_wlp1_l = 0, g_wx_wlp2_l = 0;
+static int g_wx_wlp1_r = 0, g_wx_wlp2_r = 0;
+static uint32_t g_wx_wind_lfo = 0;
+static int g_wx_th_env = 0;
+static int g_wx_th_crack = 0;
+static int g_wx_th_echo_delay = 0;
+static int g_wx_th_lp1 = 0, g_wx_th_lp2 = 0;
+
+void rf3_audio_weather(int rain_vol, int wind_vol, int thunder_trigger)
+{
+	if (rain_vol < 0) rain_vol = 0;
+	if (rain_vol > 255) rain_vol = 255;
+	if (wind_vol < 0) wind_vol = 0;
+	if (wind_vol > 255) wind_vol = 255;
+	__atomic_store_n(&g_wx_rain_target, rain_vol, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_wx_wind_target, wind_vol, __ATOMIC_RELEASE);
+	if (thunder_trigger > 0)
+		__atomic_store_n(&g_wx_thunder_req, thunder_trigger > 255 ? 255 : thunder_trigger, __ATOMIC_RELEASE);
+}
+
+static inline int clamp16(int v) { return v > 32767 ? 32767 : (v < -32768 ? -32768 : v); }
+
+static void mix_weather_grain(short *out, int frames)
+{
+	int rt = __atomic_load_n(&g_wx_rain_target, __ATOMIC_ACQUIRE);
+	int wt = __atomic_load_n(&g_wx_wind_target, __ATOMIC_ACQUIRE);
+	int treq = __atomic_exchange_n(&g_wx_thunder_req, 0, __ATOMIC_ACQ_REL);
+	if (treq > 0) {
+		g_wx_th_env = treq * 128; /* 0..32640 */
+		g_wx_th_crack = treq * 96;
+		g_wx_th_echo_delay = 24000; /* ~0.55s rolling secondary rumble */
+	}
+	if (g_wx_rain_cur == 0 && rt == 0 && g_wx_wind_cur == 0 && wt == 0 && g_wx_th_env <= 0 && g_wx_th_echo_delay <= 0)
+		return;
+
+	/* Smooth 11.6ms per-grain gain slew (zero clicks on scene/menu switches) */
+	if (g_wx_rain_cur < rt) {
+		g_wx_rain_cur += 6;
+		if (g_wx_rain_cur > rt) g_wx_rain_cur = rt;
+	} else if (g_wx_rain_cur > rt) {
+		g_wx_rain_cur -= 8;
+		if (g_wx_rain_cur < rt) g_wx_rain_cur = rt;
+	}
+	if (g_wx_wind_cur < wt) {
+		g_wx_wind_cur += 4;
+		if (g_wx_wind_cur > wt) g_wx_wind_cur = wt;
+	} else if (g_wx_wind_cur > wt) {
+		g_wx_wind_cur -= 6;
+		if (g_wx_wind_cur < wt) g_wx_wind_cur = wt;
+	}
+
+	uint32_t sl = g_wx_rng_l;
+	uint32_t sr = g_wx_rng_r;
+	int rlp_l = g_wx_rlp_l, rlp_r = g_wx_rlp_r;
+	int rdc_l = g_wx_rdc_l, rdc_r = g_wx_rdc_r;
+	int w1_l = g_wx_wlp1_l, w2_l = g_wx_wlp2_l;
+	int w1_r = g_wx_wlp1_r, w2_r = g_wx_wlp2_r;
+	uint32_t lfo = g_wx_wind_lfo;
+	int th_env = g_wx_th_env;
+	int th_crack = g_wx_th_crack;
+	int th_echo = g_wx_th_echo_delay;
+	int t1 = g_wx_th_lp1, t2 = g_wx_th_lp2;
+	const int rg = g_wx_rain_cur;
+	const int wg = g_wx_wind_cur;
+
+	for (int i = 0; i < frames; i++) {
+		/* Stereo decorrelated xorshift32 white noise [-16384..16383] */
+		sl ^= sl << 13; sl ^= sl >> 17; sl ^= sl << 5;
+		sr ^= sr << 13; sr ^= sr >> 17; sr ^= sr << 5;
+		const int nl = (int)((int32_t)sl >> 17);
+		const int nr = (int)((int32_t)sr >> 17);
+		int acc_l = 0;
+		int acc_r = 0;
+
+		/* 1. Soft band-shaped stereo rain hiss (~300Hz..3.2kHz) */
+		if (rg > 0) {
+			rlp_l += (nl - rlp_l) >> 2;
+			rlp_r += (nr - rlp_r) >> 2;
+			rdc_l += (rlp_l - rdc_l) >> 5;
+			rdc_r += (rlp_r - rdc_r) >> 5;
+			acc_l += ((rlp_l - rdc_l) * rg) >> 10;
+			acc_r += ((rlp_r - rdc_r) * rg) >> 10;
+		}
+
+		/* 2. Slow-LFO gusty wind howl (~140..560Hz 2-pole lowpass) */
+		if (wg > 0) {
+			lfo++;
+			int tri = (int)((lfo >> 9) & 511u);
+			if (tri > 255) tri = 511 - tri; /* 0..255, ~6.0s gust cycle */
+			int mod_g = (wg * (112 + (tri >> 1))) >> 8;
+			int coeff = 18 + (tri >> 3); /* 18..50 out of 256 */
+			w1_l += ((nl - w1_l) * coeff) >> 8;
+			w2_l += ((w1_l - w2_l) * coeff) >> 8;
+			w1_r += ((nr - w1_r) * coeff) >> 8;
+			w2_r += ((w1_r - w2_r) * coeff) >> 8;
+			acc_l += (w2_l * mod_g) >> 9;
+			acc_r += (w2_r * mod_g) >> 9;
+		}
+
+		/* 3. Rolling thunder sub-bass rumble + crisp lightning crack + distant echo */
+		if (th_echo > 0) {
+			th_echo--;
+			if (th_echo == 0) {
+				int swell = 14000;
+				if (th_env < swell) th_env = swell;
+			}
+		}
+		if (th_env > 0) {
+			int mono_n = (nl + nr) >> 1;
+			t1 += (mono_n - t1) >> 5;
+			t2 += (t1 - t2) >> 6;
+			int rum = (t2 * (th_env >> 7)) >> 6;
+			if (th_crack > 0) {
+				rum += (mono_n * (th_crack >> 8)) >> 8;
+				th_crack -= (th_crack >> 11) + 4;
+				if (th_crack < 0) th_crack = 0;
+			}
+			acc_l += rum;
+			acc_r += rum;
+			th_env -= (th_env >> 15) + 1;
+			if (th_env < 0) th_env = 0;
+		}
+
+		if (acc_l || acc_r) {
+			out[i * 2] = (short)clamp16(out[i * 2] + acc_l);
+			out[i * 2 + 1] = (short)clamp16(out[i * 2 + 1] + acc_r);
+		}
+	}
+
+	g_wx_rng_l = sl;
+	g_wx_rng_r = sr;
+	g_wx_rlp_l = rlp_l; g_wx_rlp_r = rlp_r;
+	g_wx_rdc_l = rdc_l; g_wx_rdc_r = rdc_r;
+	g_wx_wlp1_l = w1_l; g_wx_wlp2_l = w2_l;
+	g_wx_wlp1_r = w1_r; g_wx_wlp2_r = w2_r;
+	g_wx_wind_lfo = lfo;
+	g_wx_th_env = th_env;
+	g_wx_th_crack = th_crack;
+	g_wx_th_echo_delay = th_echo;
+	g_wx_th_lp1 = t1;
+	g_wx_th_lp2 = t2;
+}
+
+static void mix_grain(short *out, int frames)
+{
+	memset(out, 0, (size_t)frames * 2 * sizeof(short));
+	for (int v = 0; v < MAX_VOICES; v++) {
+		voice_t *vo = &g_voices[v];
+		int sfx_idx = __atomic_load_n(&vo->sfx, __ATOMIC_ACQUIRE);
+		if (sfx_idx < 0 || sfx_idx >= g_sfx_count)
+			continue;
+		sfx_t *s = &g_sfx[sfx_idx];
+		const short *pcm = __atomic_load_n(&s->pcm, __ATOMIC_ACQUIRE);
+		if (!pcm || s->frames < 2) {
+			__atomic_store_n(&vo->sfx, -1, __ATOMIC_RELEASE);
+			continue;
+		}
+		const int vol = vo->volume;
+		const unsigned step = s->step;
+		unsigned pos = vo->pos;
+		for (int i = 0; i < frames; i++) {
+			unsigned i0 = pos >> FIXBITS;
+			if ((int)i0 >= s->frames - 1) {
+				if (vo->loop) {
+					pos = 0;
+					i0 = 0;
+				} else {
+					__atomic_store_n(&vo->sfx, -1, __ATOMIC_RELEASE);
+					break;
+				}
+			}
+			const unsigned fr = pos & (FIXONE - 1);
+			const short *p = pcm + (int)i0 * 2;
+			const int sl = ((int)p[0] * (int)(FIXONE - fr) + (int)p[2] * (int)fr) >> FIXBITS;
+			const int sr = ((int)p[1] * (int)(FIXONE - fr) + (int)p[3] * (int)fr) >> FIXBITS;
+			/* vol is 0..255: >>8 is 255/256 of unity, i.e. no audible change and no divide. */
+			out[i * 2] = (short)clamp16(out[i * 2] + ((sl * vol) >> 8));
+			out[i * 2 + 1] = (short)clamp16(out[i * 2 + 1] + ((sr * vol) >> 8));
+			pos += step;
+		}
+		vo->pos = pos;
+	}
+	int sp_idx = __atomic_load_n(&g_speech_active, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&g_speech_ack, sp_idx, __ATOMIC_RELEASE);
+	if (sp_idx >= 0 && sp_idx < 2) {
+		speech_slot_t *sp = &g_speech[sp_idx];
+		if (sp->pcm && sp->frames >= 2 && sp->volume > 0) {
+			const int vol = sp->volume;
+			const unsigned step = sp->step;
+			unsigned pos = sp->pos;
+			for (int i = 0; i < frames; i++) {
+				unsigned i0 = pos >> FIXBITS;
+				if ((int)i0 >= sp->frames - 1) {
+					__atomic_store_n(&g_speech_active, -1, __ATOMIC_RELEASE);
+					break;
+				}
+				const unsigned fr = pos & (FIXONE - 1);
+				const short *p = sp->pcm + (int)i0 * 2;
+				const int sl = ((int)p[0] * (int)(FIXONE - fr) + (int)p[2] * (int)fr) >> FIXBITS;
+				const int sr = ((int)p[1] * (int)(FIXONE - fr) + (int)p[3] * (int)fr) >> FIXBITS;
+				out[i * 2] = (short)clamp16(out[i * 2] + ((sl * vol) >> 8));
+				out[i * 2 + 1] = (short)clamp16(out[i * 2 + 1] + ((sr * vol) >> 8));
+				pos += step;
+			}
+			sp->pos = pos;
+		}
+	}
+	int mvol = __atomic_load_n(&g_music_volume, __ATOMIC_ACQUIRE);
+	if (g_music_open && mvol > 0) {
+		const int vol = mvol;
+		for (int i = 0; i < frames; i++) {
+			unsigned i0 = g_music_pos >> FIXBITS;
+			if ((int)i0 >= g_music_frames - 1) {
+				if (music_fill(MUSIC_STEP) <= 0)
+					break;
+				i0 = g_music_pos >> FIXBITS;
+				if ((int)i0 >= g_music_frames - 1)
+					break;
+			}
+			const unsigned fr = g_music_pos & (FIXONE - 1);
+			const short *p = g_music_chunk + (int)i0 * 2;
+			const int ml = ((int)p[0] * (int)(FIXONE - fr) + (int)p[2] * (int)fr) >> FIXBITS;
+			const int mr = ((int)p[1] * (int)(FIXONE - fr) + (int)p[3] * (int)fr) >> FIXBITS;
+			out[i * 2] = (short)clamp16(out[i * 2] + ((ml * vol) >> 8));
+			out[i * 2 + 1] = (short)clamp16(out[i * 2 + 1] + ((mr * vol) >> 8));
+			g_music_pos += g_music_step;
+		}
+	}
+	mix_weather_grain(out, frames);
+}
+
+static int audio_thread(unsigned int argc, void *argv)
+{
+	(void)argc;
+	(void)argv;
+	/* One grain in microseconds; anything longer than this is a missed deadline. */
+	const unsigned grain_us = (unsigned)((GRAIN * 1000000ull) / (unsigned)g_out_rate);
+	while (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+		unsigned t0 = (unsigned)sceKernelGetSystemTimeWide();
+		music_apply_request();
+		/* Top the ring up every grain, so decoding is spread instead of bursting once per
+		 * chunk (that burst is what made the device buzz). */
+		if (g_music_open && __atomic_load_n(&g_music_volume, __ATOMIC_ACQUIRE) > 0 &&
+		    g_music_frames - (int)(g_music_pos >> FIXBITS) < MUSIC_LOW)
+			music_fill(MUSIC_STEP);
+		short *buf = g_mix[g_mix_idx];
+		mix_grain(buf, GRAIN);
+		for (int i = 0; i < GRAIN * 2; i++) {
+			int a = buf[i] < 0 ? -buf[i] : buf[i];
+			if (a > g_peak)
+				g_peak = a;
+		}
+		/* Only OUR work counts against the deadline: sceAudioOutOutput blocks on purpose (that is
+		 * how the port paces the thread), so charging its wait time would report every grain
+		 * late. */
+		unsigned dt = (unsigned)sceKernelGetSystemTimeWide() - t0;
+		if (dt > g_grain_max_us)
+			g_grain_max_us = dt;
+		if (dt > grain_us)
+			g_grain_late++;
+		int rc = sceAudioOutOutput(g_port, buf);
+		if (rc < 0) {
+			g_out_errors++;
+			if (!g_last_out_error)
+				g_last_out_error = "sceAudioOutOutput";
+			/* M87: Prevent 100% CPU spin storm when output fails (e.g. during suspend). */
+			sceKernelDelayThread(grain_us);
+		}
+		g_grain_count++;
+		if ((g_grain_count & 0xFF) == 0 && (g_grain_late || g_out_errors))
+			rf3_audio_log("audio: grains=%d late=%d max=%.1fms out_err=%d", g_grain_count,
+			              g_grain_late, (double)g_grain_max_us / 1000.0, g_out_errors);
+		g_mix_idx ^= 1;
+	}
+	return sceKernelExitDeleteThread(0);
+}
+
+int rf3_audio_init(void)
+{
+	for (int i = 0; i < MAX_VOICES; i++)
+		g_voices[i].sfx = -1;
+	g_out_rate = SAMPLE_RATE;
+	g_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, GRAIN, g_out_rate,
+	                             SCE_AUDIO_OUT_MODE_STEREO);
+	if (g_port < 0) {
+		/* Vita3K only accepts 48 kHz; real hardware takes 44.1k and this branch never runs. */
+		g_out_rate = OUT_RATE_ALT;
+		g_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, GRAIN, g_out_rate,
+		                             SCE_AUDIO_OUT_MODE_STEREO);
+	}
+	if (g_port < 0) {
+		rf3_audio_log("audio: sceAudioOutOpenPort failed 0x%08x", g_port);
+		return -1;
+	}
+	g_sfx_step = rate_to_step(SAMPLE_RATE, g_out_rate);
+	rf3_audio_log("audio: port open, %d Hz out (source 44100)", g_out_rate);
+	__atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
+	/* M87/P0: Pin high-priority audio mixer (0x50) exclusively to User Core 1 so its 86 Hz wakeups
+	 * NEVER preempt Core 0's QuickJS-ng + GXM render loop or thrash Core 0's L1 cache.
+	 * Stack raised 32 KiB -> 64 KiB because mp3dec_decode_frame alone uses ~18.3 KiB of stack. */
+	static const int prio_ladder[] = { 0x50, 0x100000E0, 0x10000100 };
+	static const int mix_masks[] = { SCE_KERNEL_CPU_MASK_USER_1, 0 };
+	for (unsigned m = 0; m < 2 && g_thread < 0; m++) {
+		for (unsigned i = 0; i < sizeof prio_ladder / sizeof prio_ladder[0]; i++) {
+			g_thread = sceKernelCreateThread("rf3_audio", audio_thread, prio_ladder[i], 0x10000, 0, mix_masks[m], NULL);
+			if (g_thread >= 0) {
+				if (i || m)
+					rf3_audio_log("audio: thread fallback prio=0x%08x mask=0x%x", prio_ladder[i] | 0u, mix_masks[m]);
+				break;
+			}
+			rf3_audio_log("audio: thread priority 0x%08x mask=0x%x rejected 0x%08x", prio_ladder[i] | 0u, mix_masks[m], g_thread);
+		}
+	}
+	if (g_thread < 0) {
+		rf3_audio_log("audio: thread create failed 0x%08x", g_thread);
+		__atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
+		return -1;
+	}
+	sceKernelStartThread(g_thread, 0, NULL);
+	/* Native PS Vita LwMutexes (zero pthread-embedded TLS overhead inside raw kernel threads!). */
+	if (sceKernelCreateLwMutex(&g_dec_mtx, "rf3_dec_mtx", 0, 0, NULL) >= 0 &&
+	    sceKernelCreateLwMutex(&g_voice_mtx, "rf3_vox_mtx", 0, 0, NULL) >= 0) {
+		g_mtx_ready = 1;
+		/* Background OGG decoder thread pinned to User Core 2 (zero contention with Core 0 render & Core 1 mixer!). */
+		g_dec_sema = sceKernelCreateSema("rf3_adec_sem", 0, 0, 64, NULL);
+		if (g_dec_sema >= 0) {
+			static const int dec_prio[] = { 0x70, 0x10000100 };
+			static const int dec_masks[] = { SCE_KERNEL_CPU_MASK_USER_2, 0 };
+			for (unsigned m = 0; m < 2 && g_dec_thread < 0; m++) {
+				for (unsigned i = 0; i < sizeof dec_prio / sizeof dec_prio[0]; i++) {
+					g_dec_thread = sceKernelCreateThread("rf3_audio_dec", audio_dec_thread, dec_prio[i], 0x10000, 0, dec_masks[m], NULL);
+					if (g_dec_thread >= 0) break;
+				}
+			}
+			if (g_dec_thread >= 0) {
+				sceKernelStartThread(g_dec_thread, 0, NULL);
+			} else {
+				sceKernelDeleteSema(g_dec_sema);
+				g_dec_sema = -1;
+			}
+		}
+	}
+	return 0;
+}
+
+void rf3_audio_shutdown(void)
+{
+	__atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
+	if (g_dec_sema >= 0)
+		sceKernelSignalSema(g_dec_sema, 1);
+	int thread_stopped = 1;
+	if (g_dec_thread >= 0) {
+		SceUInt timeout = 500000;
+		int wrc = sceKernelWaitThreadEnd(g_dec_thread, NULL, &timeout);
+		if (wrc == (int)0x80028005)
+			thread_stopped = 0;
+		g_dec_thread = -1;
+	}
+	if (g_dec_sema >= 0) {
+		sceKernelDeleteSema(g_dec_sema);
+		g_dec_sema = -1;
+	}
+	if (g_thread >= 0) {
+		SceUInt timeout = 500000; /* 500 ms bounded wait so a stalled driver never hangs exit */
+		int wrc = sceKernelWaitThreadEnd(g_thread, NULL, &timeout);
+		if (wrc == (int)0x80028005)
+			thread_stopped = 0;
+		g_thread = -1;
+	}
+	if (thread_stopped) {
+		rf3_audio_music_stop();
+		if (g_port >= 0) {
+			sceAudioOutReleasePort(g_port);
+			g_port = -1;
+		}
+		sfx_drain_deferred_frees(1);
+		for (int i = 0; i < g_sfx_count; i++) {
+			free(g_sfx[i].pcm);
+			g_sfx[i].pcm = NULL;
+			g_sfx[i].pcm_bytes = 0;
+		}
+		g_sfx_pcm_bytes = 0;
+		for (int i = 0; i < 2; i++) {
+			free(g_speech[i].pcm);
+			g_speech[i].pcm = NULL;
+		}
+		free(g_music_buf);
+		g_music_buf = NULL;
+		if (g_mtx_ready) {
+			sceKernelDeleteLwMutex(&g_voice_mtx);
+			sceKernelDeleteLwMutex(&g_dec_mtx);
+			g_mtx_ready = 0;
+		}
+	}
+	rf3_audio_log("audio: final grains=%d late=%d max=%.2fms out_err=%d", g_grain_count,
+	              g_grain_late, (double)g_grain_max_us / 1000.0, g_out_errors);
+}
+
+int rf3_audio_play_count(void) { return g_play_count; }
+
+int rf3_audio_peak(void)
+{
+	int p = g_peak;
+	g_peak = 0;
+	return p;
+}
+int rf3_audio_key_count(void) { return g_sfx_count; }
+int rf3_audio_music_count(void) { return g_music_count; }
+
+int rf3_audio_voice_count(void)
+{
+	int n = 0;
+	for (int i = 0; i < MAX_VOICES; i++)
+		if (__atomic_load_n(&g_voices[i].sfx, __ATOMIC_ACQUIRE) >= 0)
+			n++;
+	return n;
+}
+
+int rf3_audio_late_grains(void) { return g_grain_late; }
+int rf3_audio_out_errors(void) { return g_out_errors; }
