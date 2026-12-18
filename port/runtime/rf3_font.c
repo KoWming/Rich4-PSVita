@@ -996,11 +996,11 @@ static void tex_grave_push(int tex)
 	g_tex_grave[g_tex_grave_n++] = tex;
 }
 
-/* --- Shared 1024x512 dynamic shelf-packed GPU text atlas (2 MiB, 2x lighter & fits all modals!) ---
+/* --- Shared 1024x1024 dynamic shelf-packed GPU text atlas (4 MiB, fits 120+ dense CJK modal strings!) ---
  * Eliminates per-string vita2d_texture allocations (40-120 sceKernelAllocMemBlock syscalls &
  * texture-bind batch breaks per frame), collapsing all same-color HUD/modal text into 1 draw! */
 #define SH_ATLAS_W 1024
-#define SH_ATLAS_H 512
+#define SH_ATLAS_H 1024
 #define SH_MAX_H   192
 #define SH_PREP_CAP 1024
 
