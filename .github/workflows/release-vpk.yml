@@ -111,7 +111,7 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Resolved: version=${VER}, tag=${TAG}, vpk=${VPK_NAME}, should_release=${SHOULD_RELEASE}"
 
-      - name: Fetch optional rich4.pak asset archive (for full standalone VPK)
+      - name: Fetch rich4.pak asset archive (for full standalone VPK)
         id: pak
         shell: bash
         env:
@@ -133,19 +133,25 @@ jobs:
             echo "Downloading rich4.pak from configured URL..."
             curl -fL --retry 3 --retry-delay 5 -o "$PAK_DST" "$PAK_URL"
           else
-            # Fallback: check if repository hosts a 'pak-base' GitHub Release with rich4.pak (supports up to 2 GiB assets)
+            # Fetch rich4.pak from repository release 'pak-base' using 2-step signed redirect (never leaks Authorization header to blob storage!)
             ASSET_ID=$(curl -sS \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/pak-base" \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((str(a['id']) for a in d.get('assets',[]) if a.get('name')=='rich4.pak'), ''))" 2>/dev/null || true)
             if [[ -n "$ASSET_ID" ]]; then
-              echo "Downloading rich4.pak from repository release 'pak-base' (asset #${ASSET_ID})..."
-              curl -fL --retry 3 --retry-delay 5 \
+              echo "Resolving signed download URL for pak-base asset #${ASSET_ID}..."
+              SIGNED_URL=$(curl -sSI \
                 -H "Authorization: Bearer ${GH_TOKEN}" \
                 -H "Accept: application/octet-stream" \
-                -o "$PAK_DST" \
-                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}" \
+                | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2; exit}')
+              if [[ -z "$SIGNED_URL" ]]; then
+                echo "ERROR: Could not resolve redirect URL for pak-base asset #${ASSET_ID}" >&2
+                exit 1
+              fi
+              echo "Downloading rich4.pak from pak-base release..."
+              curl -fL --retry 3 --retry-delay 5 -o "$PAK_DST" "$SIGNED_URL"
             fi
           fi
 
@@ -202,14 +208,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Stage rich4.pak outside port/assets during vita-pack-vpk so zip doesn't waste CPU DEFLATE-compressing 617 MiB;
+          # the next step streams rich4.pak directly into the final VPK as ZIP_STORED (comp=0) for fast VitaShell install!
+          if [[ -f port/assets/rich4.pak ]]; then
+            mv port/assets/rich4.pak /tmp/rich4.pak.stage
+          fi
           cmake -S port -B port/build-vita -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake"
           cmake --build port/build-vita --target rich4_game.vpk-vpk -j"$(nproc)"
 
-      - name: Optimize VPK storage (ZIP_STORED for .pak/.qbc) & verify integrity
+      - name: Assemble full VPK (ZIP_STORED for .pak/.qbc) & verify integrity
         id: package
         shell: bash
         env:
           VPK_NAME: ${{ steps.meta.outputs.vpk_name }}
+          PAK_MODE: ${{ steps.pak.outputs.mode }}
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -217,14 +229,24 @@ jobs:
 
           src_vpk = "port/build-vita/rich4_game.vpk"
           dst_vpk = os.environ["VPK_NAME"]
+          pak_stage = "/tmp/rich4.pak.stage"
+          pak_mode = os.environ.get("PAK_MODE", "lite")
           store_only = {"assets/rich4.pak", "assets/rich4_bundle.qbc"}
 
           with zipfile.ZipFile(src_vpk, "r") as zin, zipfile.ZipFile(dst_vpk, "w", allowZip64=True) as zout:
+              has_pak = False
               for info in zin.infolist():
                   comp = zipfile.ZIP_STORED if info.filename in store_only else zipfile.ZIP_DEFLATED
                   zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                   zi.compress_type = comp
                   zout.writestr(zi, zin.read(info.filename), compress_type=comp)
+                  if info.filename == "assets/rich4.pak":
+                      has_pak = True
+              if not has_pak and os.path.isfile(pak_stage):
+                  zout.write(pak_stage, arcname="assets/rich4.pak", compress_type=zipfile.ZIP_STORED)
+                  has_pak = True
+              if pak_mode == "full":
+                  assert has_pak, "Expected full standalone VPK but assets/rich4.pak was missing!"
 
           # Full CRC32 + SCE\0 + param.sfo ATTRIBUTE2=12 verification
           with zipfile.ZipFile(dst_vpk, "r") as z:
@@ -246,6 +268,10 @@ jobs:
                       params[key] = struct.unpack_from("<I", raw, 0)[0]
               assert params.get("TITLE_ID") == "RICH4VT01", f"Unexpected TITLE_ID: {params.get('TITLE_ID')}"
               assert params.get("ATTRIBUTE2") == 12, f"Missing +109MiB RAM flag ATTRIBUTE2=12: {params.get('ATTRIBUTE2')}"
+              if pak_mode == "full":
+                  pi = z.getinfo("assets/rich4.pak")
+                  assert pi.compress_type == zipfile.ZIP_STORED, f"Expected ZIP_STORED for rich4.pak, got {pi.compress_type}"
+                  print(f"Embedded rich4.pak verified: {pi.file_size/1048576:.2f} MiB (comp=0)")
               print(f"VPK verified: {dst_vpk} ({os.path.getsize(dst_vpk)/1048576:.2f} MiB)")
               print(f"SFO verified: TITLE_ID={params['TITLE_ID']} APP_VER={params.get('APP_VER')} ATTRIBUTE2={params['ATTRIBUTE2']}")
 
@@ -281,6 +307,7 @@ jobs:
           name: "Rich4 PS Vita v${{ steps.meta.outputs.version }}"
           draft: false
           prerelease: false
+          make_latest: true
           generate_release_notes: true
           files: |
             ${{ steps.meta.outputs.vpk_name }}
